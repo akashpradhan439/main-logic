@@ -342,11 +342,14 @@ export async function getConversationBootstrap(
 ): Promise<{ bootstrap: BootstrapJson | null; senderId: string | null; error: Error | null }> {
   try {
     const { rows } = await client.query(
-      `SELECT sender_id, bootstrap_json, created_at
-       FROM messages
-       WHERE conversation_id = $1 AND bootstrap_json IS NOT NULL
-       ORDER BY created_at ASC
-       LIMIT 1`,
+      `SELECT m.sender_id, m.bootstrap_json, m.created_at
+      FROM messages m
+      JOIN conversations c ON c.id = m.conversation_id
+      WHERE m.conversation_id = $1 
+      AND m.bootstrap_json IS NOT NULL
+      AND m.sender_id = c.initiator_user_id
+      ORDER BY m.created_at DESC
+      LIMIT 1`,
       [conversationId]
     );
 
