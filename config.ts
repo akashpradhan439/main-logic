@@ -21,9 +21,42 @@ export const config = {
   redisUrl: process.env.REDIS_URL || "redis://localhost:6379",
   qrEncryptionKey: process.env.QR_ENCRYPTION_KEY || "",
   foursquareApiKey: process.env.FOURSQUARE_API_KEY || "",
-  azureOpenAIEndpoint: process.env.AZURE_OPENAI_ENDPOINT || "",
-  azureOpenAIKey: process.env.AZURE_OPENAI_API_KEY || "",
-  azureOpenAIDeployment: process.env.AZURE_OPENAI_DEPLOYMENT || "gpt-4o",
+  // Modular LLM / Inference configuration (OpenAI-compatible: Google Gemini, OpenAI, Groq, Ollama, Azure, etc.)
+  llmBaseUrl:
+    process.env.LLM_BASE_URL ||
+    process.env.AI_BASE_URL ||
+    (process.env.GEMINI_API_KEY || process.env.GOOGLE_AI_KEY
+      ? "https://generativelanguage.googleapis.com/v1beta/openai/"
+      : process.env.AZURE_OPENAI_ENDPOINT || "https://generativelanguage.googleapis.com/v1beta/openai/"),
+  llmApiKey:
+    process.env.LLM_API_KEY ||
+    process.env.AI_API_KEY ||
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_AI_KEY ||
+    process.env.AZURE_OPENAI_API_KEY ||
+    "",
+  llmModel:
+    process.env.LLM_MODEL ||
+    process.env.AI_MODEL ||
+    process.env.GEMINI_MODEL ||
+    process.env.GOOGLE_AI_MODEL ||
+    (process.env.GEMINI_API_KEY || process.env.GOOGLE_AI_KEY
+      ? "gemini-2.0-flash"
+      : process.env.AZURE_OPENAI_DEPLOYMENT ||
+        (process.env.AZURE_OPENAI_ENDPOINT || process.env.AZURE_OPENAI_API_KEY
+          ? "gpt-4o"
+          : "gemini-2.0-flash")),
+
+  // Legacy Azure aliases for backwards compatibility
+  get azureOpenAIEndpoint(): string {
+    return this.llmBaseUrl;
+  },
+  get azureOpenAIKey(): string {
+    return this.llmApiKey;
+  },
+  get azureOpenAIDeployment(): string {
+    return this.llmModel;
+  },
   azureContentSafetyEndpoint: process.env.AZURE_CONTENT_SAFETY_ENDPOINT || "",
   azureContentSafetyKey: process.env.AZURE_CONTENT_SAFETY_KEY || "",
   n8nMeetupWebhookUrl: process.env.N8N_MEETUP_WEBHOOK_URL || "",

@@ -14,7 +14,7 @@ Helping users plan safe, meaningful in-person meetups with people they've crosse
 |---|---|
 | **Role** | Entry point; decomposes the user request into a structured execution plan |
 | **Goal** | Produce a prioritized TaskPlan with named sub-tasks for Researcher and Executor |
-| **Tooling** | Azure AI Foundry (Llama-3.3-70B-Instruct) via `lib/azureClient.ts` |
+| **Tooling** | Modular Inference Manager (`lib/inferenceManager.ts`) via OpenAI-compatible endpoint (Google Gemini / Azure AI Foundry / OpenAI) |
 | **Input** | `taskType` ("meetup" or "connections") + user profile (firstName, bio, interests) |
 | **Output** | `TaskPlan { intent: string, tasks: [{ id, description, priority }] }` |
 | **Handoff** | Passes plan to Researcher via `SwarmState.plan` |
@@ -43,7 +43,7 @@ Helping users plan safe, meaningful in-person meetups with people they've crosse
 |---|---|
 | **Role** | Suggestion generator; transforms research data into personalized, actionable suggestions |
 | **Goal** | Generate 2–4 specific meetup cards or connection suggestions grounded in real data |
-| **Tooling** | Azure AI Foundry (Llama-3.3-70B-Instruct) with structured JSON output |
+| **Tooling** | Modular Inference Manager (`lib/inferenceManager.ts`) with structured JSON output (Google Gemini / OpenAI-compatible) |
 | **Input** | `SwarmState.research` + optional `critiqueResult.feedback` (on retry) + optional human feedback |
 | **Output** | `SuggestionOutput { meetupSuggestions[] | connectionSuggestions[] }` |
 | **Handoff** | Passes output to Critic via `SwarmState.executorOutput` |
@@ -57,7 +57,7 @@ Helping users plan safe, meaningful in-person meetups with people they've crosse
 |---|---|
 | **Role** | Adversarial validator; tries to find safety, specificity, and relevance flaws |
 | **Goal** | Approve only suggestions that are safe, specific to real data, and meaningfully personalized |
-| **Tooling** | Azure AI Foundry (Llama-3.3-70B-Instruct) for evaluation; Azure AI Content Safety (optional, via `AZURE_CONTENT_SAFETY_KEY`) |
+| **Tooling** | Modular Inference Manager (`lib/inferenceManager.ts`) for evaluation; Azure AI Content Safety (optional, via `AZURE_CONTENT_SAFETY_KEY`) |
 | **Input** | `SwarmState.executorOutput` + `SwarmState.research` (for ground-truth validation) |
 | **Output** | `CritiqueResult { approved: boolean, feedback: string, issues: string[] }` |
 | **Handoff** | If approved → `SwarmState.finalResult`; if rejected → back to Executor with `feedback` |
@@ -104,7 +104,7 @@ SwarmState {
   humanApprovalRequired boolean  — Set when max attempts exceeded
   finalResult    SuggestionOutput — Set when approved
   trace          AgentTrace[]    — Full audit log
-  llmProvider    "azure"|"none"  — Which LLM backend was used (Azure AI Foundry)
+  llmProvider    "google"|"azure"|"openai"|"none" — Which LLM backend was used
   createdAt      ISO timestamp
   updatedAt      ISO timestamp
   error          string | null
@@ -132,7 +132,7 @@ Redis key: `swarm:run:{runId}` · TTL: 1800s (30 min)
 | Component | Technology |
 |---|---|
 | Orchestration framework | Custom TypeScript agent loop (`lib/agentSwarm.ts`), inspired by Semantic Kernel handoff patterns |
-| LLM | Azure AI Foundry — Llama-3.3-70B-Instruct (Azure-only) |
+| LLM | Modular OpenAI-compatible Inference (`lib/inferenceManager.ts`): Google Gemini (default), Azure AI Foundry, or any OpenAI-compatible provider |
 | State / Blackboard | Managed Redis (Upstash `rediss://`) |
 | Database | Supabase / PostgreSQL |
 | Location signals | Uber H3 spatial indexing |

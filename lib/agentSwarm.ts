@@ -2,7 +2,7 @@ import { randomUUID } from "crypto";
 import pg from "pg";
 import { pool } from "./db.js";
 import { redisGet, redisSet } from "./redis.js";
-import { agentLLMClient } from "./azureClient.js";
+import { agentLLMClient } from "./inferenceManager.js";
 import { searchNearbyPlaces } from "./foursquareClient.js";
 import { midpoint } from "./connectionContext.js";
 import { cellToLatLngSafe } from "../shared/h3.js";

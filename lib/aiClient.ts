@@ -4,7 +4,12 @@ import type {
   ChatCompletionMessageToolCall,
   ChatCompletionTool,
 } from "openai/resources/chat/completions";
-import { getAzureClient, getAzureDeployment, isAzureConfigured } from "./azureClient.js";
+import {
+  getLLMClient,
+  getLLMModel,
+  isLLMConfigured,
+  defaultInferenceManager,
+} from "./inferenceManager.js";
 import {
   searchNearbyPlaces,
   getPlaceDetails,
@@ -99,12 +104,12 @@ Do not include markdown, code fences, or any text outside the JSON object.`;
 }
 
 export async function suggestInterests(bio: string, languageCode?: string | null): Promise<string[]> {
-  const client = getAzureClient();
+  const client = getLLMClient();
   if (!client) return [];
 
   try {
     const completion = await client.chat.completions.create({
-      model: getAzureDeployment(),
+      model: getLLMModel(),
       max_tokens: 256,
       temperature: 0.5,
       response_format: { type: "json_object" },
@@ -142,14 +147,14 @@ export async function suggestConnections(
 ): Promise<SuggestionResult[]> {
   if (candidates.length === 0) return [];
 
-  const client = getAzureClient();
+  const client = getLLMClient();
   if (!client) {
     return fallbackReasons(candidates);
   }
 
   try {
     const completion = await client.chat.completions.create({
-      model: getAzureDeployment(),
+      model: getLLMModel(),
       max_tokens: 1024,
       temperature: 0.5,
       response_format: { type: "json_object" },
@@ -579,6 +584,17 @@ async function executeToolCall(
 const REPLY_FREQUENCY_PENALTY = 0.5;
 const REPLY_PRESENCE_PENALTY = 0.3;
 
+function getPenaltyParams(): { frequency_penalty?: number; presence_penalty?: number } {
+  // Google Gemini's OpenAI-compatible endpoint returns HTTP 400 if frequency_penalty or presence_penalty is set
+  if (defaultInferenceManager.provider === "google") {
+    return {};
+  }
+  return {
+    frequency_penalty: REPLY_FREQUENCY_PENALTY,
+    presence_penalty: REPLY_PRESENCE_PENALTY,
+  };
+}
+
 /** Truncate a possibly-undefined string to a max length (defensive). */
 function cap(s: string | undefined, n: number): string | undefined {
   if (typeof s !== "string") return s;
@@ -623,15 +639,14 @@ async function noToolsCompletion(
   messages: ChatCompletionMessageParam[],
   onToken?: (delta: string) => void
 ): Promise<string> {
-  const client = getAzureClient();
+  const client = getLLMClient();
   if (!client) return "";
   if (onToken) {
     const stream = await client.chat.completions.create({
-      model: getAzureDeployment(),
+      model: getLLMModel(),
       max_tokens: 1024,
       temperature: 0.6,
-      frequency_penalty: REPLY_FREQUENCY_PENALTY,
-      presence_penalty: REPLY_PRESENCE_PENALTY,
+      ...getPenaltyParams(),
       stream: true,
       messages,
     });
@@ -648,11 +663,10 @@ async function noToolsCompletion(
     // Empty stream — fall through to a non-streamed completion below.
   }
   const c = await client.chat.completions.create({
-    model: getAzureDeployment(),
+    model: getLLMModel(),
     max_tokens: 1024,
     temperature: 0.6,
-    frequency_penalty: REPLY_FREQUENCY_PENALTY,
-    presence_penalty: REPLY_PRESENCE_PENALTY,
+    ...getPenaltyParams(),
     messages,
   });
   return sanitizeReply(c.choices[0]?.message?.content ?? "");
@@ -774,13 +788,13 @@ export async function chatWithAssistant(
   cards: AssistantCard[];
   rememberedConnections: ConnectionContext[];
 }> {
-  if (!isAzureConfigured()) {
+  if (!isLLMConfigured()) {
     throw new Error(
-      "Azure OpenAI not configured. Set AZURE_OPENAI_ENDPOINT and AZURE_OPENAI_API_KEY."
+      "Inference provider not configured. Set GEMINI_API_KEY (or LLM_API_KEY) and LLM_BASE_URL."
     );
   }
-  const client = getAzureClient()!;
-  const deployment = getAzureDeployment();
+  const client = getLLMClient()!;
+  const deployment = getLLMModel();
   const systemPrompt = buildAssistantSystemPrompt(userContext);
 
   // Live token streaming for the user-visible reply — only when a caller actually
@@ -1164,8 +1178,7 @@ export async function chatWithAssistant(
       model: deployment,
       max_tokens: 1024,
       temperature: 0.6,
-      frequency_penalty: REPLY_FREQUENCY_PENALTY,
-      presence_penalty: REPLY_PRESENCE_PENALTY,
+      ...getPenaltyParams(),
       stream: true,
       messages: pass2Messages,
     });
@@ -1186,8 +1199,7 @@ export async function chatWithAssistant(
         model: deployment,
         max_tokens: 1024,
         temperature: 0.6,
-        frequency_penalty: REPLY_FREQUENCY_PENALTY,
-        presence_penalty: REPLY_PRESENCE_PENALTY,
+        ...getPenaltyParams(),
         messages: pass2Messages,
       });
       reply = sanitizeReply(pass2.choices[0]?.message?.content ?? "");
@@ -1197,8 +1209,7 @@ export async function chatWithAssistant(
       model: deployment,
       max_tokens: 1024,
       temperature: 0.6,
-      frequency_penalty: REPLY_FREQUENCY_PENALTY,
-      presence_penalty: REPLY_PRESENCE_PENALTY,
+      ...getPenaltyParams(),
       messages: pass2Messages,
     });
     reply = sanitizeReply(pass2.choices[0]?.message?.content ?? "");
@@ -1207,4 +1218,4 @@ export async function chatWithAssistant(
   return { reply, cards, rememberedConnections: remembered };
 }
 
-export { isAzureConfigured };
+export { isLLMConfigured, isLLMConfigured as isAzureConfigured };

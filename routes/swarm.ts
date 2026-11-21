@@ -9,7 +9,7 @@ import {
   resumeSwarm,
   loadSwarmState,
 } from "../lib/agentSwarm.js";
-import { agentLLMClient } from "../lib/azureClient.js";
+import { agentLLMClient, defaultInferenceManager } from "../lib/inferenceManager.js";
 
 const ApproveSchema = z.object({
   approved: z.boolean(),
@@ -231,8 +231,10 @@ export function createSwarmRoutes(overrides: Partial<SwarmRouteDeps> = {}) {
       return reply.status(200).send({
         success: true,
         llmProvider: agentLLMClient.provider,
-        azureConfigured: !!config.azureOpenAIEndpoint && !!config.azureOpenAIKey,
-        deployment: config.azureOpenAIDeployment,
+        configured: defaultInferenceManager.isConfigured(),
+        model: defaultInferenceManager.getModel(),
+        azureConfigured: defaultInferenceManager.isConfigured(),
+        deployment: defaultInferenceManager.getModel(),
       });
     });
   };

@@ -27,6 +27,7 @@ const ChatSchema = z
     placeId: z.string().min(1).max(120).optional(),
     connectionUserId: z.string().uuid().optional(),
     personUserId: z.string().uuid().optional(),
+    saveHistory: z.boolean().optional(),
     suggestion: z
       .object({
         connectionId: z.string().uuid(),
@@ -137,6 +138,10 @@ export function createAssistantRoutes(overrides: Partial<AssistantRouteDeps> = {
         const chosenConnectionUserId =
           parsed.data.connectionUserId ?? suggestion?.connectionId;
         const chosenPersonUserId = parsed.data.personUserId;
+        const shouldSaveHistory =
+          parsed.data.saveHistory !== false &&
+          req.headers["x-dry-run"] !== "true" &&
+          req.headers["x-ephemeral"] !== "true";
 
         const { rows: meRows } = await db.query(
           "SELECT first_name, bio, interests, language_preference, h3_cell FROM users WHERE id = $1",
@@ -255,37 +260,41 @@ export function createAssistantRoutes(overrides: Partial<AssistantRouteDeps> = {
         );
 
         let messageId: string | null = null;
-        try {
-          const assistantMeta = JSON.stringify({ cards, rememberedConnections });
-          const { rows: inserted } = await db.query(
-            `INSERT INTO assistant_messages (user_id, role, content, metadata)
-             VALUES ($1, 'user', $2, '{}'), ($1, 'assistant', $3, $4)
-             RETURNING id, role, created_at
-             ORDER BY created_at ASC`,
-            [userId, message, aiReply, assistantMeta]
-          );
+        if (shouldSaveHistory) {
+          try {
+            const assistantMeta = JSON.stringify({ cards, rememberedConnections });
+            const { rows: inserted } = await db.query(
+              `INSERT INTO assistant_messages (user_id, role, content, metadata)
+               VALUES ($1, 'user', $2, '{}'), ($1, 'assistant', $3, $4)
+               RETURNING id, role, created_at`,
+              [userId, message, aiReply, assistantMeta]
+            );
 
-          if (inserted && inserted.length > 0) {
-            const assistantRow = inserted.find((r: { role: string }) => r.role === "assistant");
-            messageId = assistantRow?.id ?? null;
+            if (inserted && inserted.length > 0) {
+              const assistantRow = inserted.find((r: { role: string }) => r.role === "assistant");
+              messageId = assistantRow?.id ?? null;
+            }
+          } catch (err) {
+            log.error(
+              { event: "assistant_insert_exception", userId, err },
+              "Exception while persisting assistant chat turn"
+            );
           }
-        } catch (err) {
-          log.error(
-            { event: "assistant_insert_exception", userId, err },
-            "Exception while persisting assistant chat turn"
-          );
         }
 
         log.info(
           {
             event: "assistant_chat_completed",
             userId,
+            savedToDb: shouldSaveHistory,
             cardCount: cards.length,
             cardTypes: cards.map((c) => c.type),
             messageLength: message.length,
             replyLength: aiReply.length,
           },
-          "Assistant chat completed"
+          shouldSaveHistory
+            ? "Assistant chat completed"
+            : "Assistant chat completed (ephemeral, skipped DB insert)"
         );
 
         return reply.status(200).send({
