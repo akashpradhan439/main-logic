@@ -38,12 +38,13 @@ export class InferenceManager {
   private model: string;
   private explicitProvider: string | undefined;
   private defaultHeaders: Record<string, string> | undefined;
+  private routingModel: string;
 
   constructor(cfg?: InferenceConfig) {
     this.apiKey = cfg?.apiKey ?? config.llmApiKey;
     this.baseURL = cfg?.baseURL ?? config.llmBaseUrl;
-    this.routingModel = cfg?.routingModel ?? config.llmRoutingModel;
     this.model = cfg?.model ?? config.llmModel;
+    this.routingModel = cfg?.routingModel ?? config.llmRoutingModel ?? this.model;
     this.explicitProvider = cfg?.providerName;
     this.defaultHeaders = cfg?.defaultHeaders;
   }
@@ -72,6 +73,10 @@ export class InferenceManager {
 
   public getModel(): string {
     return this.model;
+  }
+
+  public getRoutingModel(): string {
+    return this.routingModel;
   }
 
   public getBaseURL(): string {
@@ -195,7 +200,7 @@ export function getLLMModel(): string {
 }
 
 export function getRoutingModel(): string {
-  return defaultInferenceManager.routingModel;
+  return defaultInferenceManager.getRoutingModel();
 }
 
 export function isLLMConfigured(): boolean {

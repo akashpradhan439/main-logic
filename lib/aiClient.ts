@@ -844,7 +844,7 @@ export async function chatWithAssistant(
   }
   const client = getLLMClient()!;
   const deployment = getLLMModel();
-  const routingModel = getLLMRoutingModel();
+  const routingModel = getRoutingModel();
   const systemPrompt = buildAssistantSystemPrompt(userContext);
 
   // Live token streaming for the user-visible reply — only when a caller actually

@@ -36,7 +36,7 @@ export const config = {
     process.env.AZURE_OPENAI_API_KEY ||
     "",
   llmRoutingModel:
-    process.env.LLM_ROUTING_MODEL
+    process.env.LLM_ROUTING_MODEL,
   llmModel:
     process.env.LLM_MODEL ||
     process.env.AI_MODEL ||
