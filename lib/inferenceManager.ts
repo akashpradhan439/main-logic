@@ -21,6 +21,7 @@ export type LLMClient = {
 export type InferenceConfig = {
   apiKey?: string;
   baseURL?: string;
+  routingModel?: string;
   model?: string;
   providerName?: string;
   defaultHeaders?: Record<string, string>;
@@ -41,6 +42,7 @@ export class InferenceManager {
   constructor(cfg?: InferenceConfig) {
     this.apiKey = cfg?.apiKey ?? config.llmApiKey;
     this.baseURL = cfg?.baseURL ?? config.llmBaseUrl;
+    this.routingModel = cfg?.routingModel ?? config.llmRoutingModel;
     this.model = cfg?.model ?? config.llmModel;
     this.explicitProvider = cfg?.providerName;
     this.defaultHeaders = cfg?.defaultHeaders;
@@ -190,6 +192,10 @@ export function getLLMClient(): OpenAI | null {
 
 export function getLLMModel(): string {
   return defaultInferenceManager.getModel();
+}
+
+export function getRoutingModel(): string {
+  return defaultInferenceManager.routingModel;
 }
 
 export function isLLMConfigured(): boolean {

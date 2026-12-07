@@ -7,6 +7,7 @@ import type {
 import {
   getLLMClient,
   getLLMModel,
+  getRoutingModel,
   isLLMConfigured,
   defaultInferenceManager,
 } from "./inferenceManager.js";
@@ -330,6 +331,26 @@ const SEARCH_EVENTS_TOOL: ChatCompletionTool = {
   },
 };
 
+const Find_Nearby_People_Tool: ChatCompletionTool = {
+  type: "function",
+  function: {
+    name: "find_nearby_people",
+    description:
+      "Find people near the user with shared interests. " +
+      "Use this when the user wants to know about others who have similar hobbies or preferences or a particular name which will be provided in the nameFilter.",
+    parameters: {
+      type: "object",
+      properties: {
+        nameFilter: {
+          type: "string",
+          description: "The name of the person to search for.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+};
+
 const GET_PLACE_DETAILS_TOOL: ChatCompletionTool = {
   type: "function",
   function: {
@@ -411,7 +432,8 @@ type ToolFanOutResult = {
 async function executeToolCall(
   toolCall: ChatCompletionMessageToolCall,
   ctx: AssistantUserContext,
-  foursquareApiKey: string
+  foursquareApiKey: string,
+  nearbyPeopleResolver?: () => Promise<NearbyPerson[]>
 ): Promise<ToolFanOutResult> {
   // OpenAI SDK v6 tool calls always have function-shaped payloads under .function;
   // keep this defensive in case a custom tool type appears later.
@@ -480,6 +502,41 @@ async function executeToolCall(
           content: JSON.stringify(summary),
         },
         card: places.length > 0 ? { type: "places", data: places } : null,
+      };
+    }
+
+    if (name === "find_nearby_people") {
+      if (!nearbyPeopleResolver) {
+        return {
+          toolMessage: {
+            role: "tool",
+            tool_call_id: toolCall.id,
+            content: JSON.stringify({ message: "Nearby people resolver not available." }),
+          },
+          card: null,
+        };
+      }
+      let people = await nearbyPeopleResolver();
+      const nameFilter =
+      typeof args["nameFilter"] === "string"
+        ? args["nameFilter"].trim().toLowerCase()
+        : "";
+
+      if (nameFilter) {
+        people = people.filter((p) =>
+          p.name.toLowerCase().includes(nameFilter)
+        );
+      }
+
+      return {
+        toolMessage: {
+          role: "tool",
+          tool_call_id: toolCall.id,
+          content: JSON.stringify({ people }),
+        },
+        card: people.length > 0
+          ? { type: "people", data: people }
+          : null,
       };
     }
 
@@ -672,19 +729,17 @@ async function noToolsCompletion(
   return sanitizeReply(c.choices[0]?.message?.content ?? "");
 }
 
-type AssistantToolName = "search_places" | "search_events" | "get_place_details";
+type AssistantToolName = "search_places" | "search_events" | "get_place_details" | "find_nearby_people";
 
 const ASSISTANT_TOOLS_BY_NAME: Record<AssistantToolName, ChatCompletionTool> = {
   search_places: SEARCH_PLACES_TOOL,
   search_events: SEARCH_EVENTS_TOOL,
   get_place_details: GET_PLACE_DETAILS_TOOL,
+  find_nearby_people: Find_Nearby_People_Tool,
 };
 
 type TurnClassification = {
-  tool: AssistantToolName | null;
-  findPeople: boolean;
-  /** When the user wants nearby people filtered by a name fragment. */
-  peopleNameFilter: string | null;
+  toolCalls: AssistantToolName[];
   connection: { mentioned: boolean; name: string | null; userId: string | null };
 };
 
@@ -704,9 +759,7 @@ async function classifyTurn(
   history: Array<{ role: "user" | "assistant"; content: string }>
 ): Promise<TurnClassification> {
   const empty: TurnClassification = {
-    tool: null,
-    findPeople: false,
-    peopleNameFilter: null,
+    toolCalls: [],
     connection: { mentioned: false, name: null, userId: null },
   };
   const recent = history
@@ -715,25 +768,21 @@ async function classifyTurn(
     .join("\n");
   const system =
     `Classify the user's latest message for a local-guide assistant.\n` +
-    `Return ONLY JSON: {"tool":"search_places"|"search_events"|"get_place_details"|"none","findPeople":boolean,"peopleNameFilter":string|null,"connection":{"mentioned":boolean,"name":string|null,"userId":string|null}}.\n` +
-    `tool:\n` +
-    `- search_places: they want somewhere to go, eat, drink, or visit (cafes, restaurants, parks, bars, gyms, attractions).\n` +
-    `- search_events: they ask about events, concerts, festivals, gigs, or what's happening on a date.\n` +
-    `- get_place_details: they ask for more detail about one specific place already mentioned.\n` +
-    `- none: greetings, small talk, general advice, or anything not needing live place/event data.\n` +
-    `findPeople: set true when the user wants to DISCOVER people around them or with similar interests ` +
-    `(e.g. "who's around me", "who has similar interests like me", "find people near me", "anyone nearby into hiking"). ` +
-    `This is about meeting NEW people, not an existing friend. When findPeople is true, set tool to "none".\n` +
-    `peopleNameFilter: when findPeople is true AND the user is asking specifically for nearby people whose NAME matches something (e.g. "people with Ram in their name", "anyone called Priya nearby", "is there a Ravi around me"), put just that name fragment here (e.g. "Ram"); otherwise null.\n` +
-    `connection: set mentioned=true when the user refers to a specific friend/connection they want to involve in plans (e.g. "meet John", "plan with Sarah", "somewhere near Alex"). ` +
-    `Put the person's name in "name" (else null) and any UUID present in "userId" (else null). ` +
-    `Do NOT treat place names, cities, or venues as connections.`;
+    `Return ONLY JSON: {"tools":["search_places","search_events","get_place_details","find_nearby_people","none"],"connection":{"mentioned":boolean,"name":string|null,"userId":string|null}}.\n` +
+    `tools may contain multiple relevant tool names. Use "none" when no live data is needed.\n` +
+    `- search_places: places to visit, eat, drink, or hang out.\n` +
+    `- search_events: events or things happening.\n` +
+    `- get_place_details: details about a specific already-known place.\n` +
+    `- find_nearby_people: nearby people or people matching a name fragment.\n` +
+    `connection: set mentioned=true only for a specific friend/connection; extract name or UUID when present.\n` +
+    `Do not treat place names, cities, or venues as connections.`;
   const user = (recent ? `Recent conversation:\n${recent}\n\n` : "") + `Latest message: ${userMessage}`;
   const uuidInMessage = userMessage.match(UUID_RE)?.[0] ?? null;
+
   try {
     const c = await client.chat.completions.create({
       model: deployment,
-      max_tokens: 80,
+      max_tokens: 120,
       temperature: 0,
       response_format: { type: "json_object" },
       messages: [
@@ -741,35 +790,35 @@ async function classifyTurn(
         { role: "user", content: user },
       ],
     });
+
     const parsed = JSON.parse(c.choices[0]?.message?.content ?? "{}") as {
-      tool?: unknown;
-      findPeople?: unknown;
-      peopleNameFilter?: unknown;
+      tools?: unknown;
       connection?: { mentioned?: unknown; name?: unknown; userId?: unknown };
     };
-    const findPeople = parsed.findPeople === true;
-    const peopleNameFilter =
-      typeof parsed.peopleNameFilter === "string" && parsed.peopleNameFilter.trim()
-        ? parsed.peopleNameFilter.trim()
-        : null;
-    const t = parsed.tool;
-    // Discovery short-circuits any place/event tool for this turn.
-    const tool: AssistantToolName | null = findPeople
-      ? null
-      : t === "search_places" || t === "search_events" || t === "get_place_details"
-        ? t
-        : null;
+
+    const toolCalls = Array.isArray(parsed.tools)
+      ? parsed.tools.filter((name): name is AssistantToolName =>
+          name === "search_places" ||
+          name === "search_events" ||
+          name === "get_place_details" ||
+          name === "find_nearby_people"
+        )
+      : [];
+
     const conn = parsed.connection ?? {};
     const name = typeof conn.name === "string" && conn.name.trim() ? conn.name.trim() : null;
     const userId =
       (typeof conn.userId === "string" && UUID_RE.test(conn.userId) ? conn.userId : null) ??
       uuidInMessage;
     const mentioned = conn.mentioned === true || name !== null || userId !== null;
-    return { tool, findPeople, peopleNameFilter, connection: { mentioned, name, userId } };
+
+    return { toolCalls, connection: { mentioned, name, userId } };
   } catch {
-    // Even on classifier failure, honor a raw UUID in the message.
     if (uuidInMessage) {
-      return { tool: null, findPeople: false, peopleNameFilter: null, connection: { mentioned: true, name: null, userId: uuidInMessage } };
+      return {
+        toolCalls: [],
+        connection: { mentioned: true, name: null, userId: uuidInMessage },
+      };
     }
     return empty;
   }
@@ -795,6 +844,7 @@ export async function chatWithAssistant(
   }
   const client = getLLMClient()!;
   const deployment = getLLMModel();
+  const routingModel = getLLMRoutingModel();
   const systemPrompt = buildAssistantSystemPrompt(userContext);
 
   // Live token streaming for the user-visible reply — only when a caller actually
@@ -848,85 +898,17 @@ export async function chatWithAssistant(
 
   // Classify intent + extract any named connection in a single JSON pass.
   onStep({ type: "agent", agent: "planner", message: "Classifying intent (tool + connection)…" });
-  let { tool: selectedTool, findPeople, peopleNameFilter, connection } = await classifyTurn(
+  let { toolCalls: selectedToolNames, connection } = await classifyTurn(
     client,
-    deployment,
+    routingModel,
     userMessage,
     history
   );
   onStep({
     type: "agent",
     agent: "planner",
-    message: `Intent → tool=${selectedTool ?? "none"}${findPeople ? ", findPeople=true" : ""}${connection.mentioned ? `, connection=${connection.name ?? connection.userId ?? "mentioned"}` : ""}`,
+    message: `Intent → tools=${selectedToolNames.join(", ") || "none"}${connection.mentioned ? `, connection=${connection.name ?? connection.userId ?? "mentioned"}` : ""}`,
   });
-
-  // "Who's around me / with similar interests" discovery short-circuit. Fetches
-  // up to 10 nearby people via the injected resolver, surfaces a chooser card,
-  // and invites the user to pick one to plan around. Handled here (not as an
-  // OpenAI tool) so aiClient stays Supabase-free and we avoid the deployment's
-  // one-tool-per-request limit.
-  if (findPeople && connectionOptions.findNearbyPeople) {
-    const filterNote = peopleNameFilter ? ` matching "${peopleNameFilter}"` : "";
-    onStep({ type: "agent", agent: "researcher", message: `Searching for nearby people${filterNote || " with shared interests"}…` });
-    let people: NearbyPerson[] = [];
-    try {
-      people = (await connectionOptions.findNearbyPeople()).slice(0, 10);
-    } catch {
-      people = [];
-    }
-
-    // Name filter: if the user asked for people whose name matches, narrow the
-    // discovered set. This keeps the reply truthful instead of dumping unrelated
-    // people when the user asked for a specific name.
-    const discovered = people;
-    if (peopleNameFilter) {
-      const needle = peopleNameFilter.toLowerCase();
-      people = people.filter((p) => p.name.toLowerCase().includes(needle));
-    }
-    onStep({
-      type: "agent",
-      agent: "researcher",
-      message: peopleNameFilter
-        ? `${people.length} of ${discovered.length} nearby match "${peopleNameFilter}"`
-        : `Found ${people.length} nearby person(s)`,
-    });
-
-    let peopleSystem: string;
-    if (people.length > 0) {
-      peopleSystem =
-        `The user asked to find people around them${peopleNameFilter ? ` whose name matches "${peopleNameFilter}"` : ""}. ` +
-        `Here is the result (already fetched — do NOT call any tool):\n` +
-        JSON.stringify({ people: people.map((p) => ({ name: p.name, sharedInterests: p.sharedInterests, nearby: p.isNearby })) }) +
-        `\nWrite a warm 2-4 sentence reply that lists these people by name, mentioning a shared interest where there is one. ` +
-        `End by inviting the user to pick someone (tap a name) so you can help plan a meetup. ` +
-        `Use ONLY the names provided — never invent people, never claim a name matches if it doesn't, and do not reveal any IDs.`;
-    } else if (peopleNameFilter) {
-      // Asked for a specific name, none nearby matched — be clear, don't dump others.
-      peopleSystem =
-        `The user asked for nearby people whose name matches "${peopleNameFilter}", but NONE of the people around them match that name. ` +
-        `Tell them plainly that you couldn't find anyone named "${peopleNameFilter}" nearby right now. ` +
-        `${discovered.length > 0 ? `You may offer that there are ${discovered.length} other people nearby they could discover if they'd like. ` : ""}` +
-        `Do NOT list names, and do NOT invent anyone.`;
-    } else {
-      peopleSystem =
-        `No people are around the user right now. Gently let them know nobody nearby matched yet and suggest they check back later or widen their interests. Do not invent any names.`;
-    }
-
-    const peopleMessages: ChatCompletionMessageParam[] = [
-      { role: "system", content: systemPrompt },
-      { role: "system", content: peopleSystem },
-      ...history.map((h) => ({ role: h.role, content: h.content })),
-      { role: "user", content: userMessage },
-    ];
-    onStep({ type: "agent", agent: "executor", message: "Composing the nearby-people list" });
-    const reply = await noToolsCompletion(peopleMessages, streamToken);
-
-    // Only surface the (clickable) people card when there is something to show.
-    const cards: AssistantCard[] = people.length > 0 ? [{ type: "people", data: people }] : [];
-    for (const card of cards) onStep({ type: "card", card });
-    onStep({ type: "agent", agent: "critic", message: `Grounded in ${people.length} discovered profile(s); no fabricated names` });
-    return { reply, cards, rememberedConnections: remembered };
-  }
 
   // Resolve a newly named connection against the user's accepted connections.
   const connNotes: string[] = [];
@@ -1045,17 +1027,19 @@ export async function chatWithAssistant(
     }
 
     onStep({ type: "agent", agent: "researcher", message: `Couldn't resolve "${suggestionSeed.place}"; falling back to a place search` });
-    // Named spot not found — still surface actionable options.
-    if (!selectedTool) selectedTool = "search_places";
-  } else if (!selectedTool && suggestionSeed?.title) {
-    // A seed with no named place (e.g. a one-liner suggestion) still opens with
-    // venue options rather than plain prose.
-    selectedTool = "search_places";
+    if (!selectedToolNames.includes("search_places")) {
+      selectedToolNames = [...selectedToolNames, "search_places"];
+    }
+  } else if (selectedToolNames.length === 0 && suggestionSeed?.title) {
+    selectedToolNames = ["search_places"];
   }
 
   // Place searches center on the midpoint between the user and the connection.
   let effectiveCoords = userContext.coords;
-  if (activeConnection && selectedTool === "search_places") {
+  if (
+    activeConnection &&
+    selectedToolNames.includes("search_places")
+  ) {
     effectiveCoords = midpoint(userContext.coords, activeConnection.coords);
   }
   const toolContext: AssistantUserContext = { ...userContext, coords: effectiveCoords };
@@ -1068,12 +1052,12 @@ export async function chatWithAssistant(
       `Planning context: the user is including their connection ${activeConnection.name} in plans.${interestText} ` +
         `Refer to ${activeConnection.name} by name and factor their interests into suggestions.`
     );
-    if (selectedTool === "search_places" && effectiveCoords) {
+    if (selectedToolNames.includes("search_places") && effectiveCoords) {
       connNotes.push(
         `Place searches this turn are centered on the midpoint between the user and ${activeConnection.name}.`
       );
     }
-    if (!selectedTool) {
+    if (!selectedToolNames.includes("search_places")) {
       connNotes.push(
         `The user isn't asking for places or events right now — simply confirm you've noted ${activeConnection.name} for future planning.`
       );
@@ -1108,40 +1092,42 @@ export async function chatWithAssistant(
     { role: "user", content: userMessage },
   ];
 
-  // Pick at most one tool up front — the deployment 400s if we offer more than
-  // one. If none is relevant (small talk, general advice, a pure connection
-  // mention), answer directly.
-  if (!selectedTool) {
+  // Offer only the tools selected by the classifier. If none are relevant,
+  // answer directly without an extra tool-capable request.
+  if (selectedToolNames.length === 0) {
     onStep({ type: "agent", agent: "executor", message: "No live data needed — replying directly" });
     const reply = await noToolsCompletion(pass1Messages, streamToken);
     return { reply, cards: [], rememberedConnections: remembered };
   }
 
-  onStep({ type: "agent", agent: "researcher", message: `Calling tool: ${selectedTool}` });
+  onStep({
+    type: "agent",
+    agent: "researcher",
+    message: `Calling tools: ${selectedToolNames.join(", ")}`,
+  });
+
   let pass1;
   try {
     pass1 = await client.chat.completions.create({
       model: deployment,
       max_tokens: 1024,
       temperature: 0.6,
-      tools: [ASSISTANT_TOOLS_BY_NAME[selectedTool]],
+      tools: selectedToolNames.map((name) => ASSISTANT_TOOLS_BY_NAME[name]),
       tool_choice: "auto",
       messages: pass1Messages,
     });
   } catch (err) {
-    // If the model emits an unparseable tool call or the tool pass fails for
-    // any reason, fall back to a tool-less prose reply rather than 500ing.
     void err;
-    const reply = await noToolsCompletion(pass1Messages);
+    const reply = await noToolsCompletion(pass1Messages, streamToken);
     return { reply, cards: [], rememberedConnections: remembered };
   }
 
   const choice = pass1.choices[0];
   const finishReason = choice?.finish_reason;
   const assistantMsg = choice?.message;
-  const toolCalls = (assistantMsg?.tool_calls ?? []) as ChatCompletionMessageToolCall[];
+  const modelToolCalls = (assistantMsg?.tool_calls ?? []) as ChatCompletionMessageToolCall[];
 
-  if (finishReason !== "tool_calls" || toolCalls.length === 0) {
+  if (finishReason !== "tool_calls" || modelToolCalls.length === 0) {
     return {
       reply: assistantMsg?.content ?? "",
       cards: [],
@@ -1150,7 +1136,14 @@ export async function chatWithAssistant(
   }
 
   const fanOut = await Promise.all(
-    toolCalls.map((tc) => executeToolCall(tc, toolContext, foursquareApiKey))
+    modelToolCalls.map((tc) =>
+      executeToolCall(
+        tc,
+        toolContext,
+        foursquareApiKey,
+        connectionOptions.findNearbyPeople
+      )
+    )
   );
 
   const cards: AssistantCard[] = fanOut
@@ -1167,7 +1160,7 @@ export async function chatWithAssistant(
     {
       role: "assistant",
       content: assistantMsg?.content ?? "",
-      tool_calls: toolCalls,
+      tool_calls: modelToolCalls,
     },
     ...fanOut.map((r) => r.toolMessage),
   ];
@@ -1217,5 +1210,9 @@ export async function chatWithAssistant(
   onStep({ type: "agent", agent: "critic", message: `Grounded in ${cards.length} live card(s); no fabricated names` });
   return { reply, cards, rememberedConnections: remembered };
 }
+
+// The classifier selects only the tools relevant to a turn. Pass 1 offers those
+// tool schemas, pass 1 tool_calls are executed with Promise.all, and pass 2
+// combines results into the final grounded reply.
 
 export { isLLMConfigured, isLLMConfigured as isAzureConfigured };
