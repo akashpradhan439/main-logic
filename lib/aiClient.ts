@@ -13,6 +13,7 @@ import {
   isLLMConfigured,
 } from "./inferenceManager.js";
 import {
+  createCompactionModel,
   createReplyModel,
   createRoutingModel,
   createToolCallingModel,
@@ -263,6 +264,8 @@ export type AssistantConnectionOptions = {
   /** When the user tapped "Plan it" on a meet-up suggestion, its details so the
    * assistant can open the conversation grounded in that specific idea. */
   suggestionSeed?: SuggestionSeed | undefined;
+  /** Compacted summary of earlier turns stored by the client. */
+  summary?: string | undefined;
 };
 
 /**
@@ -673,6 +676,7 @@ export type AssistantDeps = {
   createRoutingModel?: () => AssistantChatModelLike;
   createToolCallingModel?: () => AssistantChatModelLike;
   createReplyModel?: () => AssistantChatModelLike;
+  createCompactionModel?: () => AssistantChatModelLike;
   searchNearbyPlaces?: typeof searchNearbyPlaces;
   getPlaceDetails?: typeof getPlaceDetails;
   scrapeGoogleEvents?: typeof scrapeGoogleEvents;
@@ -864,6 +868,13 @@ export async function chatWithAssistant(
   const scrapeEventsFn = deps.scrapeGoogleEvents ?? scrapeGoogleEvents;
 
   const systemPrompt = buildAssistantSystemPrompt(userContext);
+  const trimmedSummary = connectionOptions.summary?.trim();
+  const basePrefix: BaseMessage[] = [new SystemMessage(systemPrompt)];
+  if (trimmedSummary) {
+    basePrefix.push(
+      new SystemMessage(`Summary of earlier conversation:\n${trimmedSummary}`)
+    );
+  }
   const historyMessages = toHistoryMessages(history);
 
   // Live token streaming for the user-visible reply — only when a caller actually
@@ -900,7 +911,7 @@ export async function chatWithAssistant(
       `\nWrite a short, warm reply (2-3 sentences) about THIS place by name. Do not list other places. Do not call any tool. Do not reveal the placeId.`;
 
     const tapMessages: BaseMessage[] = [
-      new SystemMessage(systemPrompt),
+      ...basePrefix,
       new SystemMessage(tapSystem),
       ...historyMessages,
       new HumanMessage(userMessage),
@@ -942,7 +953,7 @@ export async function chatWithAssistant(
       // don't run a place/event search this turn.
       const names = matches.map((m) => m.name).join(", ");
       const chooserMessages: BaseMessage[] = [
-        new SystemMessage(systemPrompt),
+        ...basePrefix,
         new SystemMessage(
           `The user referred to a connection, but several accepted connections match: ${names}. ` +
             `Briefly ask which one they mean. Do not assume, and do not list any places or events yet.`
@@ -1027,7 +1038,7 @@ export async function chatWithAssistant(
         `and invite them to refine it (time, or pick a different place). ` +
         `Do not list other places and do not reveal any IDs.`;
       const seedMessages: BaseMessage[] = [
-        new SystemMessage(systemPrompt),
+        ...basePrefix,
         new SystemMessage(seedSystem),
         ...historyMessages,
         new HumanMessage(userMessage),
@@ -1097,7 +1108,7 @@ export async function chatWithAssistant(
     );
   }
 
-  const baseSystem: BaseMessage[] = [new SystemMessage(systemPrompt)];
+  const baseSystem: BaseMessage[] = [...basePrefix];
   if (connNotes.length > 0) {
     baseSystem.push(new SystemMessage(connNotes.join("\n")));
   }
@@ -1197,5 +1208,58 @@ export async function chatWithAssistant(
 // The classifier selects only the tools relevant to a turn. Pass 1 offers those
 // tool schemas, pass 1 tool_calls are executed with Promise.all, and pass 2
 // combines results into the final grounded reply.
+
+/**
+ * Compacts older assistant conversation turns (plus an optional prior summary)
+ * into a concise factual summary so the client can trim its local history window.
+ */
+export async function compactAssistantHistory(
+  history: Array<{ role: "user" | "assistant"; content: string }>,
+  previousSummary?: string | null,
+  deps: AssistantDeps = {}
+): Promise<string> {
+  const checkConfigured = deps.isLLMConfigured ?? isLLMConfigured;
+  if (!checkConfigured()) {
+    throw new Error(
+      "Inference provider not configured. Set GEMINI_API_KEY (or LLM_API_KEY) and LLM_BASE_URL."
+    );
+  }
+
+  const trimmedPrev = previousSummary?.trim() ?? "";
+  if (history.length === 0) return trimmedPrev;
+
+  const makeCompactionModel = deps.createCompactionModel ?? createCompactionModel;
+  const transcript = history
+    .map((h) => `${h.role === "user" ? "User" : "Assistant"}: ${h.content}`)
+    .join("\n\n");
+
+  const system =
+    `You compact a local-guide assistant conversation into a concise memory summary.\n` +
+    `Preserve:\n` +
+    `- User goals, preferences, constraints (vibe, budget, cuisine, dates/times, area).\n` +
+    `- Companions/connections discussed and any plans or decisions made.\n` +
+    `- Exact names and any placeIds of places or events already shown or chosen.\n` +
+    `Rules:\n` +
+    `- Never invent facts not present in the transcript or prior summary.\n` +
+    `- Write plain, compact bullet points or short sentences (max ~200 words).\n` +
+    `- Output only the summary text, with no preamble.`;
+
+  const userParts: string[] = [];
+  if (trimmedPrev) {
+    userParts.push(`Existing summary:\n${trimmedPrev}`);
+  }
+  userParts.push(`Conversation turns to merge:\n${transcript}`);
+
+  const result = await makeCompactionModel().invoke([
+    new SystemMessage(system),
+    new HumanMessage(userParts.join("\n\n")),
+  ]);
+
+  const summary = extractMessageText(result.content).trim();
+  if (!summary) {
+    throw new Error("Compaction model returned an empty summary");
+  }
+  return summary;
+}
 
 export { isLLMConfigured, isLLMConfigured as isAzureConfigured };
