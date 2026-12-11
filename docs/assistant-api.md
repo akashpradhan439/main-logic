@@ -12,10 +12,12 @@ A conversational assistant personalized to each user (name, bio, interests, H3 l
 | `connections`  | Supabase (the user's accepted connections)          | Chooser list when a named connection is ambiguous |
 | `people`       | Supabase (people physically near the user, not yet connected) | Chooser/discovery list ("who's around me") |
 
-Chat history is persisted server-side per user in the `assistant_messages` table. Two endpoints:
+Chat history is stored **client-side** for privacy — the server stores no assistant messages. On each turn, the client passes its recent local `history` (up to 60 messages / 30 turns, oldest first), optional compacted `summary`, and `rememberedConnectionIds` to the stateless endpoints:
 
-- `POST /assistant/chat` — send a turn, get a reply + cards.
-- `GET  /assistant/history` — paginated history retrieval.
+- `POST /assistant/chat` — send a turn (with optional local history + summary), get a reply + cards + `rememberedConnectionIds`.
+- `POST /assistant/compact` — compact older local turns into a concise `summary` when approaching the history window limit.
+
+Provider-side prompt/KV prefix caching (OpenAI / Gemini) handles prompt-prefix reuse across turns automatically when the client appends new turns to `history`.
 
 Transport is HTTPS. All requests and responses are JSON.
 
@@ -182,7 +184,7 @@ type NearbyPerson = {
 
 ## `POST /assistant/chat`
 
-Send a user turn. Returns prose `reply` + optional `cards` + the assistant row id (`messageId`).
+Send a user turn (with optional client-stored `history`). Returns prose `reply` + optional `cards` + `rememberedConnectionIds`.
 
 ### Request
 
@@ -196,15 +198,25 @@ Content-Type: application/json
 
 ```ts
 {
-  message: string,            // 1-500 chars, trimmed server-side
-  placeId?: string,           // 1-120 chars; pass when the user taps a Place card
-  connectionUserId?: string,  // UUID; pass when the user taps a connections chooser card
-  personUserId?: string,      // UUID; pass when the user taps a people (nearby) chooser card
-  suggestion?: {              // pass when the user taps "Plan it" on a meet-up suggestion
-    connectionId: string,     // UUID; the suggestion's connection (echoed from the suggestion)
-    title?: string,           // 1-120 chars; the suggestion title
-    place?: string,           // 1-160 chars; the suggested spot (free text, not a placeId)
-    time?: string             // 1-80 chars; the suggested time (free text)
+  message: string,                   // 1-500 chars, trimmed server-side
+  history?: Array<{                  // optional, max 60 messages (30 turns), chronological (oldest first)
+    role: "user" | "assistant",
+    content: string,                 // 1-8000 chars
+    cards?: Array<{                  // optional; include returned cards on assistant turns for place follow-ups
+      type: string,
+      data?: unknown
+    }>
+  }>,
+  summary?: string,                  // optional, 1-4000 chars; compacted summary from POST /assistant/compact
+  rememberedConnectionIds?: string[], // optional UUIDs (max 10) echoed from the previous response
+  placeId?: string,                  // 1-120 chars; pass when the user taps a Place card
+  connectionUserId?: string,         // UUID; pass when the user taps a connections chooser card
+  personUserId?: string,             // UUID; pass when the user taps a people (nearby) chooser card
+  suggestion?: {                     // pass when the user taps "Plan it" on a meet-up suggestion
+    connectionId: string,            // UUID; the suggestion's connection (echoed from the suggestion)
+    title?: string,                  // 1-120 chars; the suggestion title
+    place?: string,                  // 1-160 chars; the suggested spot (free text, not a placeId)
+    time?: string                    // 1-80 chars; the suggested time (free text)
   }
 }
 ```
@@ -216,6 +228,9 @@ Content-Type: application/json
 | Field     | Type   | Required | Constraints / semantics                                                       |
 |-----------|--------|----------|-------------------------------------------------------------------------------|
 | `message` | string | yes      | The user's text. Min 1 char, max 500 chars. Trimmed before processing.        |
+| `history` | array  | no       | Client-stored conversation history in **chronological order** (oldest first), up to 60 messages (30 user+assistant turns). For assistant turns, include `cards` (or at least `places` / `place_detail` cards) so organic place follow-ups like *"tell me more about Cafe Dori"* resolve `placeId`s cleanly. |
+| `summary` | string | no | Optional compacted summary of earlier turns returned by `POST /assistant/compact` (1–4000 chars). Injected right after the system prompt so it stays a stable prefix for provider KV caching across subsequent turns. |
+| `rememberedConnectionIds` | string[] (UUID) | no | Up to 10 user IDs returned by the previous `/assistant/chat` response. Echo these back on follow-up turns so active companion planning context persists without server-side chat storage. All IDs are re-verified server-side on each request. |
 | `placeId` | string | no       | Foursquare `placeId` from a previously-returned card. **Pass this whenever the user taps a card** — the server short-circuits the LLM tool path, fetches the detail synchronously, and always returns a `place_detail` card with a focused reply. |
 | `connectionUserId` | string (UUID) | no | A `userId` from a `connections` chooser card. **Pass this when the user taps a connection** to lock it in as the active planning companion. Resend the original intent in `message` (e.g. "find a cafe to meet them"). |
 | `personUserId` | string (UUID) | no | A `userId` from a `people` chooser card. **Pass this when the user taps a discovered nearby person** to lock them in as the active planning companion. The server re-verifies they are genuinely nearby before accepting. Resend the original intent in `message` (e.g. "find a cafe to meet them"). |
@@ -251,9 +266,9 @@ Content-Type: application/json
 ```ts
 {
   success: true,
-  reply: string,                // always present, may be empty string on rare LLM errors
-  cards: AssistantCard[],       // 0+ cards, see Card Type Reference
-  messageId: string | null      // UUID of the persisted assistant row; null if DB insert failed
+  reply: string,                     // always present, may be empty string on rare LLM errors
+  cards: AssistantCard[],            // 0+ cards, see Card Type Reference
+  rememberedConnectionIds: string[]  // active companion user IDs to echo back on the next turn
 }
 ```
 
@@ -262,7 +277,7 @@ Content-Type: application/json
 - `reply` is the model's conversational text. Render in a chat bubble.
 - `cards` may be empty (`[]`) when the model decided no tool was needed (e.g. a general advice question), or when all tool calls returned empty results.
 - A request can return multiple cards of different types in one turn (e.g. `[{type:"places",...}, {type:"events",...}]`) when the model fans out tools in parallel.
-- `messageId` references the assistant row's `id` and can be used as a stable key for de-duplication or as a cursor base for paging.
+- `rememberedConnectionIds` carries active companion user IDs forward across turns without storing conversation state or exposing connection coordinates to the client.
 - The `reply` text never contains placeIds, raw IDs, or tool-call markup — it is safe to render directly.
 
 #### Example response — text-only (no cards)
@@ -272,7 +287,7 @@ Content-Type: application/json
   "success": true,
   "reply": "Meeting new people in a new city can be challenging. Joining local groups around your interests is a great way to start.",
   "cards": [],
-  "messageId": "354eaf27-21cd-4392-a839-ef64b313c825"
+  "rememberedConnectionIds": []
 }
 ```
 
@@ -305,7 +320,7 @@ Content-Type: application/json
       ]
     }
   ],
-  "messageId": "cad19c89-7955-4d33-9f24-cbf494b74bfd"
+  "rememberedConnectionIds": []
 }
 ```
 
@@ -344,7 +359,7 @@ Content-Type: application/json
       ]
     }
   ],
-  "messageId": "fd5e38fd-2bf9-4c49-88bf-5764328130b9"
+  "rememberedConnectionIds": []
 }
 ```
 
@@ -358,7 +373,7 @@ Content-Type: application/json
     { "type": "places", "data": [ /* ...Place[] */ ] },
     { "type": "events", "data": [ /* ...EventResult[] */ ] }
   ],
-  "messageId": "..."
+  "rememberedConnectionIds": []
 }
 ```
 
@@ -382,7 +397,7 @@ Content-Type: application/json
       }
     }
   ],
-  "messageId": "..."
+  "rememberedConnectionIds": []
 }
 ```
 
@@ -412,7 +427,7 @@ Returned when Zod validation fails. `error` is a field-map.
 }
 ```
 
-Possible field keys: `message`, `placeId`, `connectionUserId`, `personUserId`, `suggestion`. Show field-specific errors next to your inputs.
+Possible field keys: `message`, `history`, `summary`, `rememberedConnectionIds`, `placeId`, `connectionUserId`, `personUserId`, `suggestion`. Show field-specific errors next to your inputs.
 
 #### 401 Unauthorized — missing/invalid JWT
 
@@ -427,11 +442,9 @@ Possible field keys: `message`, `placeId`, `connectionUserId`, `personUserId`, `
 ```
 
 Returned when:
-- The user row could not be fetched from Supabase.
-- The Azure AI Foundry API call failed for a reason other than `tool_use_failed` (which is handled internally with a graceful fallback).
+- The user row could not be fetched from PostgreSQL.
+- The LLM inference call failed for a reason other than `tool_use_failed` (which is handled internally with a graceful fallback).
 - Any other unhandled exception.
-
-> The DB insert failing is **not** a 500. The server still returns 200 with `messageId: null` and a valid `reply`/`cards`. Client must handle `messageId === null`.
 
 ---
 
@@ -443,10 +456,8 @@ The assistant can fold one of the user's **accepted connections** into place/eve
 - **Single match:** the connection becomes the active planning companion. Place searches are re-centered on the **midpoint** between the user and the connection, and the connection's interests are factored into suggestions. The reply refers to them by name.
 - **Multiple matches:** the server returns a `connections` chooser card and asks which one. No search runs that turn. The client renders the chooser and, on tap, resends the turn with `connectionUserId` set.
 - **No place/event ask:** if the user only mentions a connection ("remember my friend John"), the assistant simply confirms it has noted them — no cards.
-- **Persistence:** the active connection is remembered across turns (carried in assistant-row `metadata.rememberedConnections`), so follow-ups like "what about a park instead?" keep using it without re-naming.
+- **Persistence:** the active connection is returned in `rememberedConnectionIds` on the response. Echo `rememberedConnectionIds` back on follow-up turns (e.g. "what about a park instead?") so it stays active without server-side chat storage.
 - **Privacy:** only mutually-accepted connections are resolvable. Unknown or non-accepted names yield a graceful "couldn't find that connection" reply.
-
-> `metadata.rememberedConnections` is an internal field surfaced via `/history`; clients should ignore it (per the unknown-field rule).
 
 ---
 
@@ -470,7 +481,7 @@ connected to** who are physically nearby.
   the active planning companion. From then on the flow mirrors connection-aware
   planning: place searches re-center on the midpoint between the user and that
   person, and their interests are factored in. The selection is remembered across
-  turns via the same `metadata.rememberedConnections` mechanism.
+  turns via the same `rememberedConnectionIds` mechanism.
 - **Privacy:** a user can only plan around someone the assistant actually
   surfaced as nearby — passing an arbitrary `personUserId` that isn't currently
   discoverable is silently ignored.
@@ -506,7 +517,7 @@ search.
 
 - It becomes the active planning companion, and place searches re-center on the
   **midpoint** between the user and that connection.
-- It persists across follow-up turns via `metadata.rememberedConnections`, so
+- It persists across follow-up turns via `rememberedConnectionIds`, so
   the user can say "what about a rooftop bar instead?" without re-sending
   `suggestion`.
 - Only **mutually-accepted** connections resolve — the id is re-verified
@@ -550,11 +561,7 @@ back** (`place_detail` or `places`).
 
 ### Persistence & follow-ups
 
-Send `suggestion` **only on the opening turn**. The connection stays locked in via
-`metadata.rememberedConnections`, so subsequent turns are plain `message`-only
-turns ("can we do 6pm instead?", "somewhere quieter?") that keep the same
-companion and planning context. Tapping a different suggestion later just sends a
-fresh `suggestion` and re-anchors the conversation.
+Send `suggestion` **only on the opening turn**. Echo the returned `rememberedConnectionIds` and local `history` on subsequent turns ("can we do 6pm instead?", "somewhere quieter?") to keep the same companion and planning context. Tapping a different suggestion later just sends a fresh `suggestion` and re-anchors the conversation.
 
 #### Example — request (tapping "Plan it" on a `detailed` suggestion)
 
@@ -594,7 +601,7 @@ Content-Type: application/json
       }
     }
   ],
-  "messageId": "b1d2c3e4-5678-49ab-9cde-0123456789ab"
+  "rememberedConnectionIds": ["17f473f7-363c-46fc-99a0-788747eca16d"]
 }
 ```
 
@@ -607,7 +614,7 @@ Content-Type: application/json
   "cards": [
     { "type": "places", "data": [ /* ...Place[] near the midpoint */ ] }
   ],
-  "messageId": "c2e3d4f5-6789-4abc-8def-1234567890ab"
+  "rememberedConnectionIds": ["17f473f7-363c-46fc-99a0-788747eca16d"]
 }
 ```
 
@@ -618,130 +625,62 @@ Content-Type: application/json
 
 ---
 
-## `GET /assistant/history`
+## `POST /assistant/compact`
 
-Paginated retrieval of past chat turns for the authenticated user, newest-first.
+Statelessly summarizes older client-stored conversation turns into a concise `summary` string so the client can trim its `history` array while preserving user preferences, companions, and discussed places (`placeId`s). Nothing is stored on the server.
 
 ### Request
 
 ```http
-GET /assistant/history?limit=20&cursor=<uuid> HTTP/1.1
+POST /assistant/compact HTTP/1.1
 Authorization: Bearer <access_token>
+Content-Type: application/json
 ```
 
-**Query parameters:**
-
-| Field    | Type   | Required | Constraints / semantics                                                       |
-|----------|--------|----------|-------------------------------------------------------------------------------|
-| `limit`  | number | no       | Default `20`, min `1`, max `50`. Coerced from string.                         |
-| `cursor` | string | no       | UUID of a previously-returned message `id`. Returns messages strictly **older** than this row's `created_at`. |
-
-The cursor row must belong to the authenticated user; otherwise the cursor is silently ignored (no error). Use the **oldest** message's `id` from the previous page as the cursor for the next page.
-
-### Success — 200 OK
+**Body schema:**
 
 ```ts
 {
-  success: true,
-  messages: AssistantMessage[],
-  hasMore: boolean
+  history: AssistantHistoryItem[],  // required, 1-100 messages, chronological (oldest first)
+  previousSummary?: string,         // optional, 1-4000 chars; prior summary to merge into
+  keepRecentCount?: number          // optional integer, 0-20 (default 0); newest messages to leave uncompacted
 }
 ```
 
-where
+| Field             | Type   | Required | Constraints / semantics |
+|-------------------|--------|----------|-------------------------|
+| `history`         | array  | yes      | 1–100 `AssistantHistoryItem` entries in chronological order (oldest first). Include `cards` on assistant turns so place names and `placeId`s are preserved in the summary. |
+| `previousSummary` | string | no       | Prior summary from an earlier `/assistant/compact` call (1–4000 chars) to fold into the updated summary. |
+| `keepRecentCount` | number | no       | Integer `0–20` (default `0`). Leaves the newest `N` messages verbatim in `keptHistory` and compacts only the older prefix. If `history.length <= keepRecentCount`, no LLM call runs and `previousSummary` is returned untouched. |
 
-```ts
-AssistantMessage = {
-  id: string,                                  // UUID, stable
-  role: "user" | "assistant",
-  content: string,                             // raw user/LLM text, safe to render
-  metadata: { cards?: AssistantCard[] } | {},  // assistant rows carry cards; user rows are usually empty {}
-  createdAt: string                            // ISO 8601 UTC timestamp
-}
-```
-
-- **Order is descending** (newest first), matching most chat UIs that load the bottom of the timeline first.
-- `hasMore` is `true` when more rows exist before the oldest one in this page. Pass `messages.at(-1).id` as the next `cursor`.
-- `metadata.cards` carries the exact same card array that was returned in the original `/chat` reply. Render history bubbles the same way you rendered them live.
-
-#### Example response
+### Success — 200 OK
 
 ```json
 {
   "success": true,
-  "messages": [
-    {
-      "id": "3e67b083-a9ac-4188-92d2-ae7d69745b0b",
-      "role": "assistant",
-      "content": "Cafe Dori @ Nappa Dori Warehouse is a charming cafe located at ...",
-      "metadata": {
-        "cards": [
-          {
-            "type": "place_detail",
-            "data": {
-              "placeId": "59e343c7f0ca95526bf08ebc",
-              "name": "Cafe Dori @ Nappa Dori Warehouse",
-              "address": "...",
-              "lat": 28.503955,
-              "lng": 77.184991,
-              "types": ["Coffee Shop", "Café"]
-            }
-          }
-        ]
-      },
-      "createdAt": "2026-05-27T18:48:50.123Z"
-    },
-    {
-      "id": "f2a48a91-eb0b-46c0-b1f1-2c6b3c6d2f80",
-      "role": "user",
-      "content": "Tell me about Cafe Dori",
-      "metadata": {},
-      "createdAt": "2026-05-27T18:48:25.000Z"
-    }
-  ],
-  "hasMore": true
+  "summary": "- User wants quiet specialty coffee shops in Indiranagar around 5pm.\n- Planning with Riya (prefers outdoor seating).\n- Discussed Cafe Dori (placeId=59e343c7f0ca95526bf08ebc) and Third Wave Coffee (placeId=fsq-1).",
+  "keptHistory": [],
+  "compactedCount": 24
 }
 ```
+
+| Field            | Type   | Description |
+|------------------|--------|-------------|
+| `summary`        | string | Updated concise summary to store locally and send as `summary` on subsequent `/assistant/chat` calls. |
+| `keptHistory`    | array  | The newest `keepRecentCount` messages (empty `[]` when `keepRecentCount` is `0` or omitted). |
+| `compactedCount` | number | How many messages from the front of `history` were folded into `summary`. |
 
 ### Errors
 
-#### 400 Bad Request — invalid query
-
-```json
-{
-  "success": false,
-  "error": {
-    "limit": ["Too big: expected number to be <=50"]
-  }
-}
-```
-
-```json
-{
-  "success": false,
-  "error": {
-    "cursor": ["Invalid UUID format"]
-  }
-}
-```
-
-#### 401 Unauthorized
-
-```json
-{ "success": false, "error": "common.errors.auth_required" }
-```
-
-#### 500 Internal Server Error
-
-```json
-{ "success": false, "error": "common.errors.unable_to_process" }
-```
+- **400 Bad Request:** Zod `fieldErrors` map (keys: `history`, `previousSummary`, `keepRecentCount`).
+- **401 Unauthorized:** `{ "success": false, "error": "common.errors.auth_required" }`
+- **500 Internal Server Error:** `{ "success": false, "error": "common.errors.unable_to_process" }` (client should retain its existing local `history` unchanged).
 
 ---
 
 ## Validation Errors
 
-Both endpoints return Zod's `fieldErrors` shape on 400. The error map's keys are the failing fields; values are arrays of human-readable messages.
+The endpoint returns Zod's `fieldErrors` shape on 400. The error map's keys are the failing fields; values are arrays of human-readable messages.
 
 ```ts
 type ValidationErrors = {
@@ -771,12 +710,16 @@ The server returns translation keys, not localized text. Map them in your i18n l
 
 ## Client Implementation Patterns
 
-### Sending a turn
+### Sending a turn (with client-side history)
 
 ```ts
 async function sendChat(
   message: string,
-  placeId?: string
+  options?: {
+    history?: AssistantHistoryItem[];
+    rememberedConnectionIds?: string[];
+    placeId?: string;
+  }
 ): Promise<ChatResponse> {
   const res = await fetch(`${API_BASE}/assistant/chat`, {
     method: "POST",
@@ -784,7 +727,14 @@ async function sendChat(
       "Content-Type": "application/json",
       "Authorization": `Bearer ${accessToken}`,
     },
-    body: JSON.stringify(placeId ? { message, placeId } : { message }),
+    body: JSON.stringify({
+      message,
+      ...(options?.history?.length ? { history: options.history.slice(-60) } : {}),
+      ...(options?.rememberedConnectionIds?.length
+        ? { rememberedConnectionIds: options.rememberedConnectionIds }
+        : {}),
+      ...(options?.placeId ? { placeId: options.placeId } : {}),
+    }),
   });
 
   const body = await res.json();
@@ -811,7 +761,11 @@ function PlaceTile({ place }: { place: Place }) {
 // 2. On tap, send a follow-up turn with the placeId.
 async function onTapPlace(place: Place) {
   appendUserMessage("Show me details"); // localized
-  const res = await sendChat("Show me details", place.placeId);
+  const res = await sendChat("Show me details", {
+    history: localHistory.slice(-60),
+    rememberedConnectionIds,
+    placeId: place.placeId,
+  });
   appendAssistantMessage(res.reply, res.cards);
 }
 ```
@@ -820,35 +774,22 @@ async function onTapPlace(place: Place) {
 
 ### Organic follow-ups (no `placeId`)
 
-If the user types something like `"tell me more about Cafe Dori"` (without tapping), just send the message normally:
+If the user types something like `"tell me more about Cafe Dori"` (without tapping), send the message with the local `history` (including the previous assistant turn's `cards`):
 
 ```ts
-await sendChat("Tell me more about Cafe Dori");
+await sendChat("Tell me more about Cafe Dori", {
+  history: localHistory.slice(-60),
+  rememberedConnectionIds,
+});
 ```
 
-The server augments the LLM's view of past assistant turns with the placeIds it returned earlier, so the model can call `get_place_details` itself. The marker is invisible to the user — `content` stored in the DB and returned from `/history` stays clean.
+The server augments the LLM's view of past assistant turns with the placeIds from the `cards` you pass in `history`, so the model can call `get_place_details` itself. Because the prompt prefix stays stable across turns as you append messages, OpenAI/Gemini prompt-prefix KV caching applies automatically.
 
-### Paginated history loading
+### Client-side history storage & compaction
 
-```ts
-async function loadOlderMessages(): Promise<void> {
-  const params = new URLSearchParams({ limit: "20" });
-  if (oldestKnownId) params.set("cursor", oldestKnownId);
+Store chat turns locally on the device (e.g. SQLite / AsyncStorage). Keep `history` in chronological order (oldest first) and send the most recent 20–30 turns (up to 60 messages) along with the latest `rememberedConnectionIds` and `summary` (if compacted) returned by the server.
 
-  const res = await fetch(`${API_BASE}/assistant/history?${params}`, {
-    headers: { "Authorization": `Bearer ${accessToken}` },
-  });
-  const body = await res.json();
-  if (!res.ok || body.success !== true) {
-    throw new AssistantApiError(res.status, body.error);
-  }
-
-  // messages are newest-first; reverse for chat-UI append order.
-  prependMessages(body.messages.slice().reverse());
-  hasMoreOlder = body.hasMore;
-  oldestKnownId = body.messages.at(-1)?.id ?? oldestKnownId;
-}
-```
+When `localHistory` grows beyond ~40–50 messages, call `POST /assistant/compact` with `keepRecentCount: 10` (for example), store the returned `summary`, and replace `localHistory` with `keptHistory`. Keep passing `{ summary, history: localHistory }` on subsequent `POST /assistant/chat` calls — because `summary` sits immediately after the system prompt, the prefix stays constant across turns for provider KV caching.
 
 ### Card rendering recommendations
 
@@ -867,10 +808,6 @@ When a turn returns both, render them as two separate cards stacked vertically i
 ### Empty `cards` array
 
 A turn with `cards: []` means the model decided no tool was needed (general advice, small-talk, error acknowledgements). Render just the prose reply.
-
-### Handling `messageId === null`
-
-`messageId` is `null` only when persistence failed but the reply was still produced. Display the reply normally; just don't store the id for paging. Don't error.
 
 ### Loading state UX
 
@@ -937,8 +874,17 @@ export type AssistantCard =
   | { type: "connections"; data: ConnectionMatch[] }
   | { type: "people"; data: NearbyPerson[] };
 
+export type AssistantHistoryItem = {
+  role: "user" | "assistant";
+  content: string;
+  cards?: AssistantCard[];
+};
+
 export type ChatRequest = {
   message: string;
+  history?: AssistantHistoryItem[];
+  summary?: string;
+  rememberedConnectionIds?: string[];
   placeId?: string;
   connectionUserId?: string;
   personUserId?: string;
@@ -954,21 +900,20 @@ export type ChatResponse = {
   success: true;
   reply: string;
   cards: AssistantCard[];
-  messageId: string | null;
+  rememberedConnectionIds: string[];
 };
 
-export type AssistantMessage = {
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  metadata: { cards?: AssistantCard[] } | Record<string, never>;
-  createdAt: string;
+export type CompactRequest = {
+  history: AssistantHistoryItem[];
+  previousSummary?: string;
+  keepRecentCount?: number;
 };
 
-export type HistoryResponse = {
+export type CompactResponse = {
   success: true;
-  messages: AssistantMessage[];
-  hasMore: boolean;
+  summary: string;
+  keptHistory: AssistantHistoryItem[];
+  compactedCount: number;
 };
 
 export type ValidationErrors = Record<string, string[]>;

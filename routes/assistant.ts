@@ -6,7 +6,7 @@ import { verifyAccessToken, AuthError } from "../shared/auth.js";
 import { cellToLatLngSafe } from "../shared/h3.js";
 import {
   chatWithAssistant,
-  type AssistantCard,
+  compactAssistantHistory,
   type AssistantUserContext,
 } from "../lib/aiClient.js";
 import { getPlaceDetails, type Place } from "../lib/foursquareClient.js";
@@ -18,16 +18,34 @@ import {
 } from "../lib/connectionContext.js";
 import { config } from "../config.js";
 
-const HISTORY_WINDOW_SIZE = 10;
+const MAX_HISTORY_MESSAGES = 60; // Up to 30 user+assistant turns
+const MAX_COMPACT_MESSAGES = 100;
 const MAX_PLACE_REFS_PER_TURN = 12;
+
+const HistoryCardSchema = z
+  .object({
+    type: z.string().min(1).max(64),
+    data: z.unknown().optional(),
+  })
+  .strict();
+
+const HistoryItemSchema = z
+  .object({
+    role: z.enum(["user", "assistant"]),
+    content: z.string().min(1).max(8000),
+    cards: z.array(HistoryCardSchema).max(12).optional(),
+  })
+  .strict();
 
 const ChatSchema = z
   .object({
     message: z.string().min(1).max(500),
+    history: z.array(HistoryItemSchema).max(MAX_HISTORY_MESSAGES).optional(),
+    summary: z.string().min(1).max(4000).optional(),
+    rememberedConnectionIds: z.array(z.string().uuid()).max(10).optional(),
     placeId: z.string().min(1).max(120).optional(),
     connectionUserId: z.string().uuid().optional(),
     personUserId: z.string().uuid().optional(),
-    saveHistory: z.boolean().optional(),
     suggestion: z
       .object({
         connectionId: z.string().uuid(),
@@ -40,34 +58,48 @@ const ChatSchema = z
   })
   .strict();
 
-function seedRememberedConnections(
-  historyRows: Array<{ role: string; metadata: Record<string, unknown> | null }>
-): ConnectionContext[] {
-  for (const row of historyRows) {
-    if (row.role !== "assistant") continue;
-    const remembered = (row.metadata as { rememberedConnections?: unknown } | null)
-      ?.rememberedConnections;
-    if (Array.isArray(remembered)) return remembered as ConnectionContext[];
-  }
-  return [];
+const CompactSchema = z
+  .object({
+    history: z.array(HistoryItemSchema).min(1).max(MAX_COMPACT_MESSAGES),
+    previousSummary: z.string().min(1).max(4000).optional(),
+    keepRecentCount: z.number().int().min(0).max(20).optional(),
+  })
+  .strict();
+
+type HistoryItemInput = z.infer<typeof HistoryItemSchema>;
+
+function formatHistoryForLLM(
+  items: HistoryItemInput[]
+): Array<{ role: "user" | "assistant"; content: string }> {
+  return items.map((h) => ({
+    role: h.role,
+    content:
+      h.role === "assistant"
+        ? augmentAssistantContent(h.content, h.cards)
+        : h.content,
+  }));
 }
 
 function augmentAssistantContent(
   content: string,
-  metadata: Record<string, unknown> | null | undefined
+  cards: Array<{ type: string; data?: unknown }> | undefined
 ): string {
-  const cards = (metadata as { cards?: AssistantCard[] } | null | undefined)?.cards;
   if (!Array.isArray(cards) || cards.length === 0) return content;
 
   const refs: string[] = [];
   for (const card of cards) {
     if (card.type === "places" && Array.isArray(card.data)) {
-      for (const p of card.data) {
-        if (p?.placeId && p?.name) refs.push(`${p.name} (placeId=${p.placeId})`);
+      for (const p of card.data as Array<{ placeId?: unknown; name?: unknown }>) {
+        if (typeof p?.placeId === "string" && typeof p?.name === "string") {
+          refs.push(`${p.name} (placeId=${p.placeId})`);
+        }
         if (refs.length >= MAX_PLACE_REFS_PER_TURN) break;
       }
-    } else if (card.type === "place_detail" && card.data?.placeId && card.data?.name) {
-      refs.push(`${card.data.name} (placeId=${card.data.placeId})`);
+    } else if (card.type === "place_detail" && card.data && typeof card.data === "object") {
+      const detail = card.data as { placeId?: unknown; name?: unknown };
+      if (typeof detail.placeId === "string" && typeof detail.name === "string") {
+        refs.push(`${detail.name} (placeId=${detail.placeId})`);
+      }
     }
     if (refs.length >= MAX_PLACE_REFS_PER_TURN) break;
   }
@@ -78,16 +110,12 @@ function augmentAssistantContent(
   );
 }
 
-const HistoryQuerySchema = z.object({
-  limit: z.coerce.number().int().min(1).max(50).default(20),
-  cursor: z.string().uuid().optional(),
-});
-
 export type AssistantRouteDeps = {
   pool: pg.Pool;
   verifyAccessToken: typeof verifyAccessToken;
   AuthError: typeof AuthError;
   chatWithAssistant: typeof chatWithAssistant;
+  compactAssistantHistory: typeof compactAssistantHistory;
   foursquareApiKey: string;
 };
 
@@ -97,6 +125,7 @@ export function createAssistantRoutes(overrides: Partial<AssistantRouteDeps> = {
     verifyAccessToken,
     AuthError,
     chatWithAssistant,
+    compactAssistantHistory,
     foursquareApiKey: config.foursquareApiKey,
     ...overrides,
   };
@@ -107,6 +136,7 @@ export function createAssistantRoutes(overrides: Partial<AssistantRouteDeps> = {
       verifyAccessToken,
       AuthError,
       chatWithAssistant,
+      compactAssistantHistory,
       foursquareApiKey,
     } = deps;
 
@@ -138,10 +168,9 @@ export function createAssistantRoutes(overrides: Partial<AssistantRouteDeps> = {
         const chosenConnectionUserId =
           parsed.data.connectionUserId ?? suggestion?.connectionId;
         const chosenPersonUserId = parsed.data.personUserId;
-        const shouldSaveHistory =
-          parsed.data.saveHistory !== false &&
-          req.headers["x-dry-run"] !== "true" &&
-          req.headers["x-ephemeral"] !== "true";
+        const clientHistory = parsed.data.history ?? [];
+        const clientSummary = parsed.data.summary?.trim();
+        const clientRememberedIds = parsed.data.rememberedConnectionIds ?? [];
 
         const { rows: meRows } = await db.query(
           "SELECT first_name, bio, interests, language_preference, h3_cell FROM users WHERE id = $1",
@@ -176,32 +205,7 @@ export function createAssistantRoutes(overrides: Partial<AssistantRouteDeps> = {
           coords,
         };
 
-        const { rows: historyRows } = await db.query(
-          "SELECT role, content, metadata FROM assistant_messages WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2",
-          [userId, HISTORY_WINDOW_SIZE]
-        );
-
-        const history = (
-          (historyRows ?? []) as Array<{
-            role: string;
-            content: string;
-            metadata: Record<string, unknown> | null;
-          }>
-        )
-          .slice()
-          .reverse()
-          .filter(
-            (h): h is { role: "user" | "assistant"; content: string; metadata: Record<string, unknown> | null } =>
-              (h.role === "user" || h.role === "assistant") &&
-              typeof h.content === "string"
-          )
-          .map((h) => ({
-            role: h.role,
-            content:
-              h.role === "assistant"
-                ? augmentAssistantContent(h.content, h.metadata)
-                : h.content,
-          }));
+        const history = formatHistoryForLLM(clientHistory);
 
         let tappedPlace: Place | null = null;
         if (tappedPlaceId) {
@@ -214,12 +218,19 @@ export function createAssistantRoutes(overrides: Partial<AssistantRouteDeps> = {
           }
         }
 
-        let seededRemembered = seedRememberedConnections(
-          (historyRows ?? []) as Array<{
-            role: string;
-            metadata: Record<string, unknown> | null;
-          }>
-        );
+        let seededRemembered: ConnectionContext[] = [];
+        for (const id of new Set(clientRememberedIds)) {
+          if (id === chosenConnectionUserId || id === chosenPersonUserId) continue;
+          const [conn] = await findAcceptedConnections(db, userId, { userId: id });
+          if (conn) {
+            seededRemembered.push(conn);
+            continue;
+          }
+          const nearby = await findNearbyPersonContext(db, userId, id);
+          if (nearby) {
+            seededRemembered.push(nearby);
+          }
+        }
 
         if (chosenConnectionUserId) {
           const [chosenConn] = await findAcceptedConnections(db, userId, {
@@ -256,52 +267,30 @@ export function createAssistantRoutes(overrides: Partial<AssistantRouteDeps> = {
             suggestionSeed: suggestion
               ? { title: suggestion.title, place: suggestion.place, time: suggestion.time }
               : undefined,
+            summary: clientSummary,
           }
         );
 
-        let messageId: string | null = null;
-        if (shouldSaveHistory) {
-          try {
-            const assistantMeta = JSON.stringify({ cards, rememberedConnections });
-            const { rows: inserted } = await db.query(
-              `INSERT INTO assistant_messages (user_id, role, content, metadata)
-               VALUES ($1, 'user', $2, '{}'), ($1, 'assistant', $3, $4)
-               RETURNING id, role, created_at`,
-              [userId, message, aiReply, assistantMeta]
-            );
-
-            if (inserted && inserted.length > 0) {
-              const assistantRow = inserted.find((r: { role: string }) => r.role === "assistant");
-              messageId = assistantRow?.id ?? null;
-            }
-          } catch (err) {
-            log.error(
-              { event: "assistant_insert_exception", userId, err },
-              "Exception while persisting assistant chat turn"
-            );
-          }
-        }
+        const rememberedConnectionIds = rememberedConnections.map((c) => c.userId);
 
         log.info(
           {
             event: "assistant_chat_completed",
             userId,
-            savedToDb: shouldSaveHistory,
+            historyLength: history.length,
             cardCount: cards.length,
             cardTypes: cards.map((c) => c.type),
             messageLength: message.length,
             replyLength: aiReply.length,
           },
-          shouldSaveHistory
-            ? "Assistant chat completed"
-            : "Assistant chat completed (ephemeral, skipped DB insert)"
+          "Assistant chat completed (stateless)"
         );
 
         return reply.status(200).send({
           success: true,
           reply: aiReply,
           cards,
-          messageId,
+          rememberedConnectionIds,
         });
       } catch (err) {
         log.error(
@@ -314,7 +303,7 @@ export function createAssistantRoutes(overrides: Partial<AssistantRouteDeps> = {
       }
     });
 
-    app.get("/assistant/history", async (req, reply) => {
+    app.post("/assistant/compact", async (req, reply) => {
       const log = req.log;
       try {
         let userId: string;
@@ -330,76 +319,56 @@ export function createAssistantRoutes(overrides: Partial<AssistantRouteDeps> = {
           throw err;
         }
 
-        const parsed = HistoryQuerySchema.safeParse(req.query);
+        const parsed = CompactSchema.safeParse(req.body);
         if (!parsed.success) {
           return reply
             .status(400)
             .send({ success: false, error: parsed.error.flatten().fieldErrors });
         }
-        const { limit, cursor } = parsed.data;
 
-        let cursorCreatedAt: string | null = null;
-        if (cursor) {
-          const { rows: cursorRows } = await db.query(
-            "SELECT created_at FROM assistant_messages WHERE id = $1 AND user_id = $2",
-            [cursor, userId]
-          );
-          const cursorRow = cursorRows[0] as { created_at: string } | undefined;
-
-          if (!cursorRow) {
-            log.error(
-              { event: "assistant_history_cursor_failure", userId, cursor },
-              "Failed to resolve cursor"
-            );
-            return reply
-              .status(500)
-              .send({ success: false, error: req.t("common.errors.unable_to_process") });
-          }
-          cursorCreatedAt = cursorRow.created_at;
+        const { history: clientHistory, previousSummary, keepRecentCount = 0 } = parsed.data;
+        if (keepRecentCount > 0 && clientHistory.length <= keepRecentCount) {
+          return reply.status(200).send({
+            success: true,
+            summary: previousSummary?.trim() ?? "",
+            keptHistory: clientHistory,
+            compactedCount: 0,
+          });
         }
 
-        let queryText = "SELECT id, role, content, metadata, created_at FROM assistant_messages WHERE user_id = $1";
-        const queryParams: unknown[] = [userId];
-        let paramIdx = 2;
+        const toCompact =
+          keepRecentCount > 0
+            ? clientHistory.slice(0, -keepRecentCount)
+            : clientHistory;
+        const keptHistory =
+          keepRecentCount > 0 ? clientHistory.slice(-keepRecentCount) : [];
 
-        if (cursorCreatedAt) {
-          queryText += ` AND created_at < $${paramIdx}`;
-          queryParams.push(cursorCreatedAt);
-          paramIdx++;
-        }
+        const summary = await compactAssistantHistory(
+          formatHistoryForLLM(toCompact),
+          previousSummary
+        );
 
-        queryText += ` ORDER BY created_at DESC LIMIT $${paramIdx}`;
-        queryParams.push(limit + 1);
-
-        const { rows: rowsResult } = await db.query(queryText, queryParams);
-
-        const all = (rowsResult ?? []) as Array<{
-          id: string;
-          role: string;
-          content: string;
-          metadata: Record<string, unknown> | null;
-          created_at: string;
-        }>;
-        const hasMore = all.length > limit;
-        const sliced = hasMore ? all.slice(0, limit) : all;
-
-        const messages = sliced.map((r) => ({
-          id: r.id,
-          role: r.role,
-          content: r.content,
-          metadata: r.metadata ?? {},
-          createdAt: r.created_at,
-        }));
+        log.info(
+          {
+            event: "assistant_compact_completed",
+            userId,
+            compactedCount: toCompact.length,
+            keptCount: keptHistory.length,
+            summaryLength: summary.length,
+          },
+          "Assistant conversation compacted (stateless)"
+        );
 
         return reply.status(200).send({
           success: true,
-          messages,
-          hasMore,
+          summary,
+          keptHistory,
+          compactedCount: toCompact.length,
         });
       } catch (err) {
         log.error(
-          { event: "assistant_history_error", err },
-          "Unexpected error in GET /assistant/history"
+          { event: "assistant_compact_error", err },
+          "Unexpected error in POST /assistant/compact"
         );
         return reply
           .status(500)

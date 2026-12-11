@@ -1,16 +1,22 @@
-import type OpenAI from "openai";
-import type {
-  ChatCompletionMessageParam,
-  ChatCompletionMessageToolCall,
-  ChatCompletionTool,
-} from "openai/resources/chat/completions";
+import {
+  AIMessage,
+  BaseMessage,
+  HumanMessage,
+  SystemMessage,
+  tool,
+  ToolMessage,
+} from "langchain";
+import { z } from "zod";
 import {
   getLLMClient,
   getLLMModel,
-  getRoutingModel,
   isLLMConfigured,
-  defaultInferenceManager,
 } from "./inferenceManager.js";
+import {
+  createReplyModel,
+  createRoutingModel,
+  createToolCallingModel,
+} from "./assistantLangChain.js";
 import {
   searchNearbyPlaces,
   getPlaceDetails,
@@ -279,99 +285,6 @@ export type AssistantStepEmit = (step: AssistantStep) => void;
  * (and thus live token streaming) vs the production no-op. */
 const NOOP_STEP: AssistantStepEmit = () => {};
 
-const SEARCH_PLACES_TOOL: ChatCompletionTool = {
-  type: "function",
-  function: {
-    name: "search_places",
-    description:
-      "Search for nearby places (restaurants, cafes, parks, venues, attractions, etc.). " +
-      "Use when the user asks where to go, eat, drink, or hang out. " +
-      "Returns a list of places with name, address, and coordinates. " +
-      "Only call this tool ONCE per turn.",
-    parameters: {
-      type: "object",
-      properties: {
-        query: {
-          type: "string",
-          description:
-            "Short search phrase or category, e.g. 'coffee shop', 'pizza', 'park', 'museum', 'rooftop bar', 'gym'. " +
-            "Keep it 1-3 words. Do not include location words — the server already knows the user's coordinates.",
-        },
-        radius: {
-          type: "number",
-          description: "Search radius in metres (default 5000, max 100000).",
-        },
-      },
-      required: ["query"],
-      additionalProperties: false,
-    },
-  },
-};
-
-const SEARCH_EVENTS_TOOL: ChatCompletionTool = {
-  type: "function",
-  function: {
-    name: "search_events",
-    description:
-      "Search for real-world events (concerts, festivals, meetups, sports, exhibitions). " +
-      "Use when the user asks what's happening, what to do this weekend, or about specific event types. " +
-      "Always include a city name in the query when one is known (the user's city or one mentioned in the conversation).",
-    parameters: {
-      type: "object",
-      properties: {
-        query: {
-          type: "string",
-          description:
-            "Event topic plus a city name when available, e.g. 'live music Delhi', 'food festival Hyderabad', 'tech meetup Bangalore'. If no city is known, just the topic.",
-        },
-      },
-      required: ["query"],
-      additionalProperties: false,
-    },
-  },
-};
-
-const Find_Nearby_People_Tool: ChatCompletionTool = {
-  type: "function",
-  function: {
-    name: "find_nearby_people",
-    description:
-      "Find people near the user with shared interests. " +
-      "Use this when the user wants to know about others who have similar hobbies or preferences or a particular name which will be provided in the nameFilter.",
-    parameters: {
-      type: "object",
-      properties: {
-        nameFilter: {
-          type: "string",
-          description: "The name of the person to search for.",
-        },
-      },
-      additionalProperties: false,
-    },
-  },
-};
-
-const GET_PLACE_DETAILS_TOOL: ChatCompletionTool = {
-  type: "function",
-  function: {
-    name: "get_place_details",
-    description:
-      "Get detailed information about a specific place by its placeId. " +
-      "Use this only after a previous search_places call returned a place the user is now asking more about.",
-    parameters: {
-      type: "object",
-      properties: {
-        placeId: {
-          type: "string",
-          description: "The placeId returned from a previous search_places result.",
-        },
-      },
-      required: ["placeId"],
-      additionalProperties: false,
-    },
-  },
-};
-
 function buildAssistantSystemPrompt(ctx: AssistantUserContext): string {
   const lines: string[] = [
     `You are a friendly, knowledgeable local guide assistant for ${ctx.firstName}.`,
@@ -420,236 +333,282 @@ function buildAssistantSystemPrompt(ctx: AssistantUserContext): string {
   return lines.join("\n");
 }
 
-type ToolFanOutResult = {
-  toolMessage: {
-    role: "tool";
-    tool_call_id: string;
-    content: string;
-  };
-  card: AssistantCard | null;
+export type AssistantToolOverrides = {
+  searchNearbyPlaces?: typeof searchNearbyPlaces;
+  getPlaceDetails?: typeof getPlaceDetails;
+  scrapeGoogleEvents?: typeof scrapeGoogleEvents;
 };
 
-async function executeToolCall(
-  toolCall: ChatCompletionMessageToolCall,
+export function createAssistantTools(
   ctx: AssistantUserContext,
   foursquareApiKey: string,
-  nearbyPeopleResolver?: () => Promise<NearbyPerson[]>
-): Promise<ToolFanOutResult> {
-  // OpenAI SDK v6 tool calls always have function-shaped payloads under .function;
-  // keep this defensive in case a custom tool type appears later.
-  const fn = (toolCall as { function?: { name?: string; arguments?: string } }).function;
-  const name = fn?.name ?? "";
-  const argsRaw = fn?.arguments ?? "{}";
+  nearbyPeopleResolver?: () => Promise<NearbyPerson[]>,
+  overrides: AssistantToolOverrides = {}
+) {
+  const searchPlacesFn = overrides.searchNearbyPlaces ?? searchNearbyPlaces;
+  const getPlaceDetailsFn = overrides.getPlaceDetails ?? getPlaceDetails;
+  const scrapeEventsFn = overrides.scrapeGoogleEvents ?? scrapeGoogleEvents;
 
-  let args: Record<string, unknown> = {};
-  try {
-    args = JSON.parse(argsRaw);
-  } catch {
-    return {
-      toolMessage: {
-        role: "tool",
-        tool_call_id: toolCall.id,
-        content: JSON.stringify({ error: "Invalid tool arguments." }),
-      },
-      card: null,
-    };
-  }
-
-  try {
-    if (name === "search_places") {
-      const query = typeof args["query"] === "string" ? args["query"] : "";
-      const radius =
-        typeof args["radius"] === "number" && args["radius"] > 0
-          ? Math.min(args["radius"], 5000)
-          : 5000;
+  const searchPlaces = tool(
+    async ({ query, radius }): Promise<[string, AssistantCard | null]> => {
+      const clampedRadius =
+        typeof radius === "number" && radius > 0 ? Math.min(radius, 5000) : 5000;
       if (!ctx.coords || !query) {
-        return {
-          toolMessage: {
-            role: "tool",
-            tool_call_id: toolCall.id,
-            content: JSON.stringify(
-              !ctx.coords
-                ? { message: "User location unavailable; cannot search nearby." }
-                : { message: "No query provided." }
-            ),
-          },
-          card: null,
-        };
+        return [
+          JSON.stringify(
+            !ctx.coords
+              ? { message: "User location unavailable; cannot search nearby." }
+              : { message: "No query provided." }
+          ),
+          null,
+        ];
       }
-      const places = await searchNearbyPlaces(
-        foursquareApiKey,
-        ctx.coords.lat,
-        ctx.coords.lng,
-        query,
-        radius
-      );
-      const summary =
-        places.length === 0
-          ? { message: "No places found." }
-          : {
-              places: places.map((p) => ({
-                placeId: p.placeId,
-                name: p.name,
-                address: p.address,
-                rating: p.rating,
-                types: p.types,
-              })),
-            };
-      return {
-        toolMessage: {
-          role: "tool",
-          tool_call_id: toolCall.id,
-          content: JSON.stringify(summary),
-        },
-        card: places.length > 0 ? { type: "places", data: places } : null,
-      };
-    }
 
-    if (name === "find_nearby_people") {
-      if (!nearbyPeopleResolver) {
-        return {
-          toolMessage: {
-            role: "tool",
-            tool_call_id: toolCall.id,
-            content: JSON.stringify({ message: "Nearby people resolver not available." }),
-          },
-          card: null,
-        };
-      }
-      let people = await nearbyPeopleResolver();
-      const nameFilter =
-      typeof args["nameFilter"] === "string"
-        ? args["nameFilter"].trim().toLowerCase()
-        : "";
-
-      if (nameFilter) {
-        people = people.filter((p) =>
-          p.name.toLowerCase().includes(nameFilter)
+      try {
+        const places = await searchPlacesFn(
+          foursquareApiKey,
+          ctx.coords.lat,
+          ctx.coords.lng,
+          query,
+          clampedRadius
         );
+        const summary =
+          places.length === 0
+            ? { message: "No places found." }
+            : {
+                places: places.map((p) => ({
+                  placeId: p.placeId,
+                  name: p.name,
+                  address: p.address,
+                  rating: p.rating,
+                  types: p.types,
+                })),
+              };
+        return [
+          JSON.stringify(summary),
+          places.length > 0 ? { type: "places", data: places } : null,
+        ];
+      } catch {
+        return [JSON.stringify({ message: "Tool execution failed; no results." }), null];
       }
-
-      return {
-        toolMessage: {
-          role: "tool",
-          tool_call_id: toolCall.id,
-          content: JSON.stringify({ people }),
-        },
-        card: people.length > 0
-          ? { type: "people", data: people }
-          : null,
-      };
+    },
+    {
+      name: "search_places",
+      description:
+        "Search for nearby places (restaurants, cafes, parks, venues, attractions, etc.). " +
+        "Use when the user asks where to go, eat, drink, or hang out. " +
+        "Returns a list of places with name, address, and coordinates. " +
+        "Only call this tool ONCE per turn.",
+      schema: z.object({
+        query: z
+          .string()
+          .describe(
+            "Short search phrase or category, e.g. 'coffee shop', 'pizza', 'park', 'museum', 'rooftop bar', 'gym'. " +
+              "Keep it 1-3 words. Do not include location words — the server already knows the user's coordinates."
+          ),
+        radius: z
+          .number()
+          .optional()
+          .describe("Search radius in metres (default 5000, max 100000)."),
+      }),
+      responseFormat: "content_and_artifact",
     }
+  );
 
-    if (name === "search_events") {
-      const query = typeof args["query"] === "string" ? args["query"] : "";
+  const searchEvents = tool(
+    async ({ query }): Promise<[string, AssistantCard | null]> => {
       // Google's events search doesn't understand raw lat/lng as a query suffix;
       // it expects a city name. The model is told via the tool description to
       // include a city in the query itself, so we don't pass coords here.
       const locationStr: string | null = null;
       if (!query) {
-        return {
-          toolMessage: {
-            role: "tool",
-            tool_call_id: toolCall.id,
-            content: JSON.stringify({ message: "No query provided." }),
-          },
-          card: null,
-        };
+        return [JSON.stringify({ message: "No query provided." }), null];
       }
-      const events = await scrapeGoogleEvents(query, locationStr);
-      const summary =
-        events.length === 0
-          ? { message: "No events found." }
-          : {
-              // Cap field lengths — scraped date/time strings are sometimes
-              // malformed (e.g. repeated date ranges) and can seed a model
-              // token-loop if passed verbatim.
-              events: events.map((e) => ({
-                title: cap(e.title, 80),
-                date: cap(e.date, 40),
-                time: cap(e.time, 40),
-                venue: cap(e.venue, 80),
-                address: cap(e.address, 120),
-              })),
-            };
-      return {
-        toolMessage: {
-          role: "tool",
-          tool_call_id: toolCall.id,
-          content: JSON.stringify(summary),
-        },
-        card: events.length > 0 ? { type: "events", data: events } : null,
-      };
-    }
 
-    if (name === "get_place_details") {
-      const placeId = typeof args["placeId"] === "string" ? args["placeId"] : "";
+      try {
+        const events = await scrapeEventsFn(query, locationStr);
+        const summary =
+          events.length === 0
+            ? { message: "No events found." }
+            : {
+                // Cap field lengths — scraped date/time strings are sometimes
+                // malformed (e.g. repeated date ranges) and can seed a model
+                // token-loop if passed verbatim.
+                events: events.map((e) => ({
+                  title: cap(e.title, 80),
+                  date: cap(e.date, 40),
+                  time: cap(e.time, 40),
+                  venue: cap(e.venue, 80),
+                  address: cap(e.address, 120),
+                })),
+              };
+        return [
+          JSON.stringify(summary),
+          events.length > 0 ? { type: "events", data: events } : null,
+        ];
+      } catch {
+        return [JSON.stringify({ message: "Tool execution failed; no results." }), null];
+      }
+    },
+    {
+      name: "search_events",
+      description:
+        "Search for real-world events (concerts, festivals, meetups, sports, exhibitions). " +
+        "Use when the user asks what's happening, what to do this weekend, or about specific event types. " +
+        "Always include a city name in the query when one is known (the user's city or one mentioned in the conversation).",
+      schema: z.object({
+        query: z
+          .string()
+          .describe(
+            "Event topic plus a city name when available, e.g. 'live music Delhi', 'food festival Hyderabad', 'tech meetup Bangalore'. If no city is known, just the topic."
+          ),
+      }),
+      responseFormat: "content_and_artifact",
+    }
+  );
+
+  const findNearbyPeople = tool(
+    async ({ nameFilter }): Promise<[string, AssistantCard | null]> => {
+      if (!nearbyPeopleResolver) {
+        return [
+          JSON.stringify({ message: "Nearby people resolver not available." }),
+          null,
+        ];
+      }
+
+      try {
+        let people = await nearbyPeopleResolver();
+        const normalizedFilter =
+          typeof nameFilter === "string" ? nameFilter.trim().toLowerCase() : "";
+
+        if (normalizedFilter) {
+          people = people.filter((p) =>
+            p.name.toLowerCase().includes(normalizedFilter)
+          );
+        }
+
+        return [
+          JSON.stringify({ people }),
+          people.length > 0 ? { type: "people", data: people } : null,
+        ];
+      } catch {
+        return [JSON.stringify({ message: "Tool execution failed; no results." }), null];
+      }
+    },
+    {
+      name: "find_nearby_people",
+      description:
+        "Find people near the user with shared interests. " +
+        "Use this when the user wants to know about others who have similar hobbies or preferences or a particular name which will be provided in the nameFilter.",
+      schema: z.object({
+        nameFilter: z
+          .string()
+          .optional()
+          .describe("The name of the person to search for."),
+      }),
+      responseFormat: "content_and_artifact",
+    }
+  );
+
+  const getPlaceDetailsTool = tool(
+    async ({ placeId }): Promise<[string, AssistantCard | null]> => {
       if (!placeId) {
-        return {
-          toolMessage: {
-            role: "tool",
-            tool_call_id: toolCall.id,
-            content: JSON.stringify({ message: "No placeId provided." }),
-          },
-          card: null,
-        };
+        return [JSON.stringify({ message: "No placeId provided." }), null];
       }
-      const detail = await getPlaceDetails(foursquareApiKey, placeId);
-      const summary = detail
-        ? {
-            place: {
-              placeId: detail.placeId,
-              name: detail.name,
-              address: detail.address,
-              rating: detail.rating,
-              types: detail.types,
-            },
-          }
-        : { message: "Place not found." };
-      return {
-        toolMessage: {
-          role: "tool",
-          tool_call_id: toolCall.id,
-          content: JSON.stringify(summary),
-        },
-        card: detail ? { type: "place_detail", data: detail } : null,
-      };
-    }
 
-    return {
-      toolMessage: {
-        role: "tool",
-        tool_call_id: toolCall.id,
-        content: JSON.stringify({ error: `Unknown tool: ${name}` }),
-      },
-      card: null,
-    };
-  } catch {
-    return {
-      toolMessage: {
-        role: "tool",
-        tool_call_id: toolCall.id,
-        content: JSON.stringify({ message: "Tool execution failed; no results." }),
-      },
-      card: null,
-    };
-  }
+      try {
+        const detail = await getPlaceDetailsFn(foursquareApiKey, placeId);
+        const summary = detail
+          ? {
+              place: {
+                placeId: detail.placeId,
+                name: detail.name,
+                address: detail.address,
+                rating: detail.rating,
+                types: detail.types,
+              },
+            }
+          : { message: "Place not found." };
+        return [
+          JSON.stringify(summary),
+          detail ? { type: "place_detail", data: detail } : null,
+        ];
+      } catch {
+        return [JSON.stringify({ message: "Tool execution failed; no results." }), null];
+      }
+    },
+    {
+      name: "get_place_details",
+      description:
+        "Get detailed information about a specific place by its placeId. " +
+        "Use this only after a previous search_places call returned a place the user is now asking more about.",
+      schema: z.object({
+        placeId: z
+          .string()
+          .describe("The placeId returned from a previous search_places result."),
+      }),
+      responseFormat: "content_and_artifact",
+    }
+  );
+
+  return {
+    search_places: searchPlaces,
+    search_events: searchEvents,
+    find_nearby_people: findNearbyPeople,
+    get_place_details: getPlaceDetailsTool,
+  };
 }
 
-// Repetition penalties discourage the model from falling into a degenerate
-// token-loop (e.g. "7 7 7 7 …") when tool results contain messy values.
-const REPLY_FREQUENCY_PENALTY = 0.5;
-const REPLY_PRESENCE_PENALTY = 0.3;
+export type AssistantToolsMap = ReturnType<typeof createAssistantTools>;
 
-function getPenaltyParams(): { frequency_penalty?: number; presence_penalty?: number } {
-  // Google Gemini's OpenAI-compatible endpoint returns HTTP 400 if frequency_penalty or presence_penalty is set
-  if (defaultInferenceManager.provider === "google") {
-    return {};
+type ModelToolCall = {
+  readonly type?: "tool_call";
+  id?: string;
+  name: string;
+  args: Record<string, unknown>;
+};
+
+async function runToolCall(
+  tc: ModelToolCall,
+  toolsByName: AssistantToolsMap
+): Promise<{
+  toolMessage: ToolMessage;
+  card: AssistantCard | null;
+}> {
+  const toolCallId = tc.id ?? "";
+  const selectedTool = toolsByName[tc.name as AssistantToolName] as
+    | { invoke: (input: { id: string; name: string; args: Record<string, unknown>; type: "tool_call" }) => Promise<ToolMessage> }
+    | undefined;
+  if (!selectedTool) {
+    return {
+      toolMessage: new ToolMessage({
+        tool_call_id: toolCallId,
+        name: tc.name,
+        content: JSON.stringify({ error: `Unknown tool: ${tc.name}` }),
+      }),
+      card: null,
+    };
   }
-  return {
-    frequency_penalty: REPLY_FREQUENCY_PENALTY,
-    presence_penalty: REPLY_PRESENCE_PENALTY,
-  };
+
+  try {
+    const result = await selectedTool.invoke({
+      id: toolCallId,
+      name: tc.name,
+      args: tc.args,
+      type: "tool_call",
+    });
+    const card = (result.artifact as AssistantCard | null | undefined) ?? null;
+    return { toolMessage: result, card };
+  } catch {
+    return {
+      toolMessage: new ToolMessage({
+        tool_call_id: toolCallId,
+        name: tc.name,
+        content: JSON.stringify({ error: "Invalid tool arguments." }),
+      }),
+      card: null,
+    };
+  }
 }
 
 /** Truncate a possibly-undefined string to a max length (defensive). */
@@ -692,53 +651,116 @@ function sanitizeReply(text: string): string {
   return cleaned;
 }
 
-async function noToolsCompletion(
-  messages: ChatCompletionMessageParam[],
+export type AssistantModelMessage = {
+  content: unknown;
+  tool_calls?: ModelToolCall[];
+};
+
+export type AssistantChatModelLike = {
+  invoke(messages: BaseMessage[]): Promise<AssistantModelMessage>;
+  stream?(messages: BaseMessage[]): Promise<AsyncIterable<{ content: unknown }>>;
+  bindTools?(
+    tools: Array<AssistantToolsMap[AssistantToolName]>,
+    kwargs?: { tool_choice?: "auto" }
+  ): { invoke(messages: BaseMessage[]): Promise<AssistantModelMessage> };
+  withStructuredOutput?: (
+    schema: typeof TurnClassificationSchema
+  ) => { invoke(messages: BaseMessage[]): Promise<z.infer<typeof TurnClassificationSchema>> };
+};
+
+export type AssistantDeps = {
+  isLLMConfigured?: () => boolean;
+  createRoutingModel?: () => AssistantChatModelLike;
+  createToolCallingModel?: () => AssistantChatModelLike;
+  createReplyModel?: () => AssistantChatModelLike;
+  searchNearbyPlaces?: typeof searchNearbyPlaces;
+  getPlaceDetails?: typeof getPlaceDetails;
+  scrapeGoogleEvents?: typeof scrapeGoogleEvents;
+};
+
+function extractMessageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (
+          part &&
+          typeof part === "object" &&
+          typeof (part as { text?: unknown }).text === "string"
+        ) {
+          return (part as { text: string }).text;
+        }
+        return "";
+      })
+      .join("");
+  }
+  return "";
+}
+
+function toHistoryMessages(
+  history: Array<{ role: "user" | "assistant"; content: string }>
+): BaseMessage[] {
+  return history.map((h) =>
+    h.role === "user" ? new HumanMessage(h.content) : new AIMessage(h.content)
+  );
+}
+
+export async function completeReply(
+  replyModel: AssistantChatModelLike,
+  messages: BaseMessage[],
   onToken?: (delta: string) => void
 ): Promise<string> {
-  const client = getLLMClient();
-  if (!client) return "";
-  if (onToken) {
-    const stream = await client.chat.completions.create({
-      model: getLLMModel(),
-      max_tokens: 1024,
-      temperature: 0.6,
-      ...getPenaltyParams(),
-      stream: true,
-      messages,
-    });
+  if (onToken && replyModel.stream) {
     let full = "";
-    for await (const chunk of stream) {
-      const delta = chunk.choices[0]?.delta?.content ?? "";
-      if (delta) {
-        full += delta;
-        try { onToken(delta); } catch { /* ignore emitter errors */ }
-        if (looksLikeLoop(full)) break; // stop a degenerate token-loop early
+    let hasEmitted = false;
+    try {
+      const stream = await replyModel.stream(messages);
+      for await (const chunk of stream) {
+        const delta = extractMessageText(chunk.content);
+        if (delta) {
+          full += delta;
+          hasEmitted = true;
+          try {
+            onToken(delta);
+          } catch {
+            /* ignore emitter errors */
+          }
+          if (looksLikeLoop(full)) break; // stop a degenerate token-loop early
+        }
       }
+      if (full.trim()) return sanitizeReply(full);
+    } catch {
+      if (hasEmitted && full.trim()) return sanitizeReply(full);
+      // Stream failed before emitting non-empty text — fall through to .invoke().
     }
-    if (full.trim()) return sanitizeReply(full);
-    // Empty stream — fall through to a non-streamed completion below.
+    // Empty stream — fall through to non-streamed completion below.
   }
-  const c = await client.chat.completions.create({
-    model: getLLMModel(),
-    max_tokens: 1024,
-    temperature: 0.6,
-    ...getPenaltyParams(),
-    messages,
-  });
-  return sanitizeReply(c.choices[0]?.message?.content ?? "");
+
+  const result = await replyModel.invoke(messages);
+  return sanitizeReply(extractMessageText(result.content));
 }
 
 type AssistantToolName = "search_places" | "search_events" | "get_place_details" | "find_nearby_people";
 
-const ASSISTANT_TOOLS_BY_NAME: Record<AssistantToolName, ChatCompletionTool> = {
-  search_places: SEARCH_PLACES_TOOL,
-  search_events: SEARCH_EVENTS_TOOL,
-  get_place_details: GET_PLACE_DETAILS_TOOL,
-  find_nearby_people: Find_Nearby_People_Tool,
-};
+export const TurnClassificationSchema = z.object({
+  tools: z.array(
+    z.enum([
+      "search_places",
+      "search_events",
+      "get_place_details",
+      "find_nearby_people",
+      "none",
+    ])
+  ),
+  connection: z.object({
+    mentioned: z.boolean(),
+    name: z.string().nullable(),
+    userId: z.string().nullable(),
+  }),
+});
 
-type TurnClassification = {
+export type TurnClassification = {
   toolCalls: AssistantToolName[];
   connection: { mentioned: boolean; name: string | null; userId: string | null };
 };
@@ -749,12 +771,10 @@ const UUID_RE =
 // This Foundry deployment rejects any request that offers more than one tool
 // (400 UnsupportedToolUse: "does not support more than one tool call"). So we
 // classify the user's intent first and offer at most ONE tool on the main call.
-// The same JSON pass also extracts any connection the user named, so connection
-// awareness costs no extra LLM round-trip. A no-tools JSON completion never
-// trips the one-tool limit.
-async function classifyTurn(
-  client: OpenAI,
-  deployment: string,
+// The same structured pass also extracts any connection the user named, so
+// connection awareness costs no extra LLM round-trip.
+export async function classifyTurn(
+  routingModel: AssistantChatModelLike,
   userMessage: string,
   history: Array<{ role: "user" | "assistant"; content: string }>
 ): Promise<TurnClassification> {
@@ -768,8 +788,7 @@ async function classifyTurn(
     .join("\n");
   const system =
     `Classify the user's latest message for a local-guide assistant.\n` +
-    `Return ONLY JSON: {"tools":["search_places","search_events","get_place_details","find_nearby_people","none"],"connection":{"mentioned":boolean,"name":string|null,"userId":string|null}}.\n` +
-    `tools may contain multiple relevant tool names. Use "none" when no live data is needed.\n` +
+    `tools may contain multiple relevant tool names. Use ["none"] when no live data is needed.\n` +
     `- search_places: places to visit, eat, drink, or hang out.\n` +
     `- search_events: events or things happening.\n` +
     `- get_place_details: details about a specific already-known place.\n` +
@@ -780,21 +799,14 @@ async function classifyTurn(
   const uuidInMessage = userMessage.match(UUID_RE)?.[0] ?? null;
 
   try {
-    const c = await client.chat.completions.create({
-      model: deployment,
-      max_tokens: 120,
-      temperature: 0,
-      response_format: { type: "json_object" },
-      messages: [
-        { role: "system", content: system },
-        { role: "user", content: user },
-      ],
-    });
-
-    const parsed = JSON.parse(c.choices[0]?.message?.content ?? "{}") as {
-      tools?: unknown;
-      connection?: { mentioned?: unknown; name?: unknown; userId?: unknown };
-    };
+    if (!routingModel.withStructuredOutput) {
+      throw new Error("Routing model does not support structured output");
+    }
+    const classifier = routingModel.withStructuredOutput(TurnClassificationSchema);
+    const parsed = await classifier.invoke([
+      new SystemMessage(system),
+      new HumanMessage(user),
+    ]);
 
     const toolCalls = Array.isArray(parsed.tools)
       ? parsed.tools.filter((name): name is AssistantToolName =>
@@ -805,7 +817,7 @@ async function classifyTurn(
         )
       : [];
 
-    const conn = parsed.connection ?? {};
+    const conn = parsed.connection ?? { mentioned: false, name: null, userId: null };
     const name = typeof conn.name === "string" && conn.name.trim() ? conn.name.trim() : null;
     const userId =
       (typeof conn.userId === "string" && UUID_RE.test(conn.userId) ? conn.userId : null) ??
@@ -831,21 +843,28 @@ export async function chatWithAssistant(
   foursquareApiKey: string,
   tappedPlace: Place | null = null,
   connectionOptions: AssistantConnectionOptions = {},
-  onStep: AssistantStepEmit = NOOP_STEP
+  onStep: AssistantStepEmit = NOOP_STEP,
+  deps: AssistantDeps = {}
 ): Promise<{
   reply: string;
   cards: AssistantCard[];
   rememberedConnections: ConnectionContext[];
 }> {
-  if (!isLLMConfigured()) {
+  const checkConfigured = deps.isLLMConfigured ?? isLLMConfigured;
+  if (!checkConfigured()) {
     throw new Error(
       "Inference provider not configured. Set GEMINI_API_KEY (or LLM_API_KEY) and LLM_BASE_URL."
     );
   }
-  const client = getLLMClient()!;
-  const deployment = getLLMModel();
-  const routingModel = getRoutingModel();
+  const makeRoutingModel = deps.createRoutingModel ?? createRoutingModel;
+  const makeToolCallingModel = deps.createToolCallingModel ?? createToolCallingModel;
+  const makeReplyModel = deps.createReplyModel ?? createReplyModel;
+  const searchPlacesFn = deps.searchNearbyPlaces ?? searchNearbyPlaces;
+  const getPlaceDetailsFn = deps.getPlaceDetails ?? getPlaceDetails;
+  const scrapeEventsFn = deps.scrapeGoogleEvents ?? scrapeGoogleEvents;
+
   const systemPrompt = buildAssistantSystemPrompt(userContext);
+  const historyMessages = toHistoryMessages(history);
 
   // Live token streaming for the user-visible reply — only when a caller actually
   // wants introspection, so production stays on the non-streaming path.
@@ -880,14 +899,14 @@ export async function chatWithAssistant(
       }) +
       `\nWrite a short, warm reply (2-3 sentences) about THIS place by name. Do not list other places. Do not call any tool. Do not reveal the placeId.`;
 
-    const tapMessages: ChatCompletionMessageParam[] = [
-      { role: "system", content: systemPrompt },
-      { role: "system", content: tapSystem },
-      ...history.map((h) => ({ role: h.role, content: h.content })),
-      { role: "user", content: userMessage },
+    const tapMessages: BaseMessage[] = [
+      new SystemMessage(systemPrompt),
+      new SystemMessage(tapSystem),
+      ...historyMessages,
+      new HumanMessage(userMessage),
     ];
 
-    const reply = await noToolsCompletion(tapMessages, streamToken);
+    const reply = await completeReply(makeReplyModel(), tapMessages, streamToken);
     onStep({ type: "card", card: { type: "place_detail", data: tappedPlace } });
     return {
       reply,
@@ -896,11 +915,10 @@ export async function chatWithAssistant(
     };
   }
 
-  // Classify intent + extract any named connection in a single JSON pass.
+  // Classify intent + extract any named connection in a single structured pass.
   onStep({ type: "agent", agent: "planner", message: "Classifying intent (tool + connection)…" });
   let { toolCalls: selectedToolNames, connection } = await classifyTurn(
-    client,
-    routingModel,
+    makeRoutingModel(),
     userMessage,
     history
   );
@@ -923,19 +941,17 @@ export async function chatWithAssistant(
       // Ambiguous — offer a chooser card and ask which one. Don't remember,
       // don't run a place/event search this turn.
       const names = matches.map((m) => m.name).join(", ");
-      const chooserMessages: ChatCompletionMessageParam[] = [
-        { role: "system", content: systemPrompt },
-        {
-          role: "system",
-          content:
-            `The user referred to a connection, but several accepted connections match: ${names}. ` +
-            `Briefly ask which one they mean. Do not assume, and do not list any places or events yet.`,
-        },
-        ...history.map((h) => ({ role: h.role, content: h.content })),
-        { role: "user", content: userMessage },
+      const chooserMessages: BaseMessage[] = [
+        new SystemMessage(systemPrompt),
+        new SystemMessage(
+          `The user referred to a connection, but several accepted connections match: ${names}. ` +
+            `Briefly ask which one they mean. Do not assume, and do not list any places or events yet.`
+        ),
+        ...historyMessages,
+        new HumanMessage(userMessage),
       ];
       onStep({ type: "agent", agent: "executor", message: "Composing clarifying question" });
-      const reply = await noToolsCompletion(chooserMessages, streamToken);
+      const reply = await completeReply(makeReplyModel(), chooserMessages, streamToken);
       const chooserCard: AssistantCard = {
         type: "connections",
         data: matches.map((m) => ({ userId: m.userId, name: m.name, interests: m.interests })),
@@ -975,7 +991,7 @@ export async function chatWithAssistant(
     let resolved: Place | null = null;
     if (center) {
       onStep({ type: "agent", agent: "researcher", message: `Resolving exact place "${suggestionSeed.place}"…` });
-      const matches = await searchNearbyPlaces(
+      const matches = await searchPlacesFn(
         foursquareApiKey,
         center.lat,
         center.lng,
@@ -985,7 +1001,7 @@ export async function chatWithAssistant(
       // Prefer an exact (case-insensitive) name match; else the top-ranked hit.
       const top = matches.find((p) => p.name.trim().toLowerCase() === wanted) ?? matches[0] ?? null;
       // Enrich to full detail (website/photos) like a card tap would.
-      if (top) resolved = (await getPlaceDetails(foursquareApiKey, top.placeId)) ?? top;
+      if (top) resolved = (await getPlaceDetailsFn(foursquareApiKey, top.placeId)) ?? top;
     }
 
     if (resolved) {
@@ -1010,13 +1026,13 @@ export async function chatWithAssistant(
         `confirm ${resolved.name} as the spot${suggestionSeed.time ? ` ${suggestionSeed.time}` : ""}, ` +
         `and invite them to refine it (time, or pick a different place). ` +
         `Do not list other places and do not reveal any IDs.`;
-      const seedMessages: ChatCompletionMessageParam[] = [
-        { role: "system", content: systemPrompt },
-        { role: "system", content: seedSystem },
-        ...history.map((h) => ({ role: h.role, content: h.content })),
-        { role: "user", content: userMessage },
+      const seedMessages: BaseMessage[] = [
+        new SystemMessage(systemPrompt),
+        new SystemMessage(seedSystem),
+        ...historyMessages,
+        new HumanMessage(userMessage),
       ];
-      const reply = await noToolsCompletion(seedMessages, streamToken);
+      const reply = await completeReply(makeReplyModel(), seedMessages, streamToken);
       onStep({ type: "card", card: { type: "place_detail", data: resolved } });
       onStep({ type: "agent", agent: "critic", message: `Grounded in exact place: ${resolved.name}` });
       return {
@@ -1081,22 +1097,22 @@ export async function chatWithAssistant(
     );
   }
 
-  const baseSystem: ChatCompletionMessageParam[] = [{ role: "system", content: systemPrompt }];
+  const baseSystem: BaseMessage[] = [new SystemMessage(systemPrompt)];
   if (connNotes.length > 0) {
-    baseSystem.push({ role: "system", content: connNotes.join("\n") });
+    baseSystem.push(new SystemMessage(connNotes.join("\n")));
   }
 
-  const pass1Messages: ChatCompletionMessageParam[] = [
+  const pass1Messages: BaseMessage[] = [
     ...baseSystem,
-    ...history.map((h) => ({ role: h.role, content: h.content })),
-    { role: "user", content: userMessage },
+    ...historyMessages,
+    new HumanMessage(userMessage),
   ];
 
   // Offer only the tools selected by the classifier. If none are relevant,
   // answer directly without an extra tool-capable request.
   if (selectedToolNames.length === 0) {
     onStep({ type: "agent", agent: "executor", message: "No live data needed — replying directly" });
-    const reply = await noToolsCompletion(pass1Messages, streamToken);
+    const reply = await completeReply(makeReplyModel(), pass1Messages, streamToken);
     return { reply, cards: [], rememberedConnections: remembered };
   }
 
@@ -1106,44 +1122,43 @@ export async function chatWithAssistant(
     message: `Calling tools: ${selectedToolNames.join(", ")}`,
   });
 
-  let pass1;
+  const toolsByName = createAssistantTools(
+    toolContext,
+    foursquareApiKey,
+    connectionOptions.findNearbyPeople,
+    {
+      searchNearbyPlaces: searchPlacesFn,
+      getPlaceDetails: getPlaceDetailsFn,
+      scrapeGoogleEvents: scrapeEventsFn,
+    }
+  );
+  const selectedTools = selectedToolNames.map((name) => toolsByName[name]);
+  const toolCaller = makeToolCallingModel();
+  const invokableWithTools = toolCaller.bindTools
+    ? toolCaller.bindTools(selectedTools, { tool_choice: "auto" })
+    : toolCaller;
+
+  let pass1Msg: AssistantModelMessage;
   try {
-    pass1 = await client.chat.completions.create({
-      model: deployment,
-      max_tokens: 1024,
-      temperature: 0.6,
-      tools: selectedToolNames.map((name) => ASSISTANT_TOOLS_BY_NAME[name]),
-      tool_choice: "auto",
-      messages: pass1Messages,
-    });
+    pass1Msg = await invokableWithTools.invoke(pass1Messages);
   } catch (err) {
     void err;
-    const reply = await noToolsCompletion(pass1Messages, streamToken);
+    const reply = await completeReply(makeReplyModel(), pass1Messages, streamToken);
     return { reply, cards: [], rememberedConnections: remembered };
   }
 
-  const choice = pass1.choices[0];
-  const finishReason = choice?.finish_reason;
-  const assistantMsg = choice?.message;
-  const modelToolCalls = (assistantMsg?.tool_calls ?? []) as ChatCompletionMessageToolCall[];
+  const modelToolCalls = pass1Msg.tool_calls ?? [];
 
-  if (finishReason !== "tool_calls" || modelToolCalls.length === 0) {
+  if (modelToolCalls.length === 0) {
     return {
-      reply: assistantMsg?.content ?? "",
+      reply: extractMessageText(pass1Msg.content),
       cards: [],
       rememberedConnections: remembered,
     };
   }
 
   const fanOut = await Promise.all(
-    modelToolCalls.map((tc) =>
-      executeToolCall(
-        tc,
-        toolContext,
-        foursquareApiKey,
-        connectionOptions.findNearbyPeople
-      )
-    )
+    modelToolCalls.map((tc) => runToolCall(tc, toolsByName))
   );
 
   const cards: AssistantCard[] = fanOut
@@ -1155,58 +1170,26 @@ export async function chatWithAssistant(
   onStep({ type: "agent", agent: "researcher", message: `Tool returned ${resultCount} result(s)` });
   onStep({ type: "agent", agent: "executor", message: "Composing grounded reply from tool results" });
 
-  const pass2Messages: ChatCompletionMessageParam[] = [
+  const pass1AiMessage =
+    pass1Msg instanceof BaseMessage
+      ? pass1Msg
+      : new AIMessage({
+          content: extractMessageText(pass1Msg.content),
+          tool_calls: modelToolCalls.map((tc) => ({
+            id: tc.id ?? "",
+            name: tc.name,
+            args: tc.args,
+            type: "tool_call" as const,
+          })),
+        });
+
+  const pass2Messages: BaseMessage[] = [
     ...pass1Messages,
-    {
-      role: "assistant",
-      content: assistantMsg?.content ?? "",
-      tool_calls: modelToolCalls,
-    },
+    pass1AiMessage,
     ...fanOut.map((r) => r.toolMessage),
   ];
 
-  let reply: string;
-  if (streamToken) {
-    const stream = await client.chat.completions.create({
-      model: deployment,
-      max_tokens: 1024,
-      temperature: 0.6,
-      ...getPenaltyParams(),
-      stream: true,
-      messages: pass2Messages,
-    });
-    let full = "";
-    for await (const chunk of stream) {
-      const delta = chunk.choices[0]?.delta?.content ?? "";
-      if (delta) {
-        full += delta;
-        streamToken(delta);
-        if (looksLikeLoop(full)) break; // stop a degenerate token-loop early
-      }
-    }
-    // Guard against an occasional empty stream — fall back to non-streamed.
-    if (full.trim()) {
-      reply = sanitizeReply(full);
-    } else {
-      const pass2 = await client.chat.completions.create({
-        model: deployment,
-        max_tokens: 1024,
-        temperature: 0.6,
-        ...getPenaltyParams(),
-        messages: pass2Messages,
-      });
-      reply = sanitizeReply(pass2.choices[0]?.message?.content ?? "");
-    }
-  } else {
-    const pass2 = await client.chat.completions.create({
-      model: deployment,
-      max_tokens: 1024,
-      temperature: 0.6,
-      ...getPenaltyParams(),
-      messages: pass2Messages,
-    });
-    reply = sanitizeReply(pass2.choices[0]?.message?.content ?? "");
-  }
+  const reply = await completeReply(makeReplyModel(), pass2Messages, streamToken);
   onStep({ type: "agent", agent: "critic", message: `Grounded in ${cards.length} live card(s); no fabricated names` });
   return { reply, cards, rememberedConnections: remembered };
 }
