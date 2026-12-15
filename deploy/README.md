@@ -53,10 +53,58 @@ Then start the API and workers as usual (`npm run dev`, `npm run worker:location
 
 The API handles `SIGTERM`/`SIGINT` for graceful shutdown; systemd units use `TimeoutStopSec=30` and `KillSignal=SIGTERM`.
 
-## Metrics (Prometheus)
+## Metrics (independent Prometheus stack)
 
-- **API**: `GET http://<host>:3000/metrics` — `location_updates_total`
-- **Location worker**: `GET http://<host>:9091/metrics` (override with `METRICS_PORT`) — `queue_jobs_total`, `queue_failures_total`, `proximity_matches_total`
-- **Notifications worker**: `GET http://<host>:9092/metrics` (override with `METRICS_PORT`) — `queue_jobs_total`, `queue_failures_total`, `notifications_sent_total`, `notifications_failed_total`
+The application deployment and observability stack have separate lifecycles.
+The deployment hook only starts `docker-compose.prod.yml`; it does not upgrade,
+restart, or otherwise manage Prometheus. API and worker `/metrics` endpoints are
+available only over the shared Docker network and are not host-published.
+Nginx explicitly returns 404 for public `/metrics` paths.
 
-Configure Prometheus to scrape these three targets.
+Create the shared network once before starting either Compose project:
+
+```bash
+docker network create mainlogic-observability
+```
+
+Start or update the app as usual, then start the independent monitoring stack:
+
+```bash
+docker compose -f docker-compose.prod.yml up -d --build
+docker compose -f observability/docker-compose.yml up -d
+```
+
+Stop or update monitoring without touching the application:
+
+```bash
+docker compose -f observability/docker-compose.yml down
+docker compose -f observability/docker-compose.yml pull
+docker compose -f observability/docker-compose.yml up -d
+```
+
+Prometheus scrapes these Docker DNS targets every 15 seconds:
+
+| Target | Endpoint | Metrics |
+|---|---|---|
+| `api:3000` | `/metrics` | HTTP request count, non-2xx errors, duration plus existing business counters |
+| `worker-location:9091` | `/metrics` | Queue count/failures/duration and proximity matches |
+| `worker-notifications:9092` | `/metrics` | Queue count/failures/duration and notification outcomes |
+| `worker-messaging:9093` | `/metrics` | Queue count/failures/duration and notification outcomes |
+| `node-exporter:9100` | `/metrics` | Host OS metrics (CPU, memory, filesystem, network) |
+
+Prometheus retains 15 days of samples in the persistent `prometheus_data`
+volume. Node Exporter reports host-level OS metrics; it does not provide
+per-container resource metrics. No Prometheus or exporter port is published on
+the host. Access Prometheus from a container on `mainlogic-observability` or
+through a separately configured private access method; do not expose it
+publicly. The Node Exporter container mounts host `/proc`, `/sys`, and `/` read
+only to collect host metrics.
+
+Counters are in-memory and reset when an API or worker process restarts. Use
+Prometheus counter functions such as `rate()` or `increase()` to account for
+resets rather than interpreting a raw decrease as negative work. HTTP request
+labels use method, Fastify route template, and exact status code; unmatched
+routes use a fixed `unmatched` label. Raw paths, query strings, and user data
+are never labels. API error responses are defined as statuses outside the 2xx
+range and exported as `http_errors_total`. `/metrics` requests are excluded
+from API HTTP request metrics.

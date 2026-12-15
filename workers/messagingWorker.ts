@@ -209,6 +209,7 @@ async function main() {
       const requestId =
         (msg.properties.headers?.requestId as string | undefined) ?? `worker-${Date.now()}`;
       const logCtx = { requestId, event: "messaging_worker_received" };
+      const finishJob = metrics.startQueueJob();
 
       try {
         const payload = JSON.parse(msg.content.toString()) as unknown;
@@ -323,6 +324,8 @@ async function main() {
         );
         metrics.incQueueFailed();
         channel.nack(msg, false, true);
+      } finally {
+        finishJob();
       }
     },
     { noAck: false }

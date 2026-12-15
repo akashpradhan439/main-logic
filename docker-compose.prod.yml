@@ -31,6 +31,9 @@ services:
       - N8N_MEETUP_SUGGESTIONS_WEBHOOK_URL=http://n8n:5678/webhook/meetup-suggestions
       - N8N_EVENTS_SCRAPER_WEBHOOK_URL=http://n8n:5678/webhook/events-scraper
     command: ["npm", "start"]
+    networks:
+      - default
+      - observability
 
   worker-location:
     build: .
@@ -47,6 +50,9 @@ services:
     environment:
       - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672
     command: ["npm", "run", "worker:location:prod"]
+    networks:
+      - default
+      - observability
 
   worker-notifications:
     build: .
@@ -63,6 +69,9 @@ services:
     environment:
       - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672
     command: ["npm", "run", "worker:notifications:prod"]
+    networks:
+      - default
+      - observability
 
   worker-messaging:
     build: .
@@ -79,6 +88,9 @@ services:
     environment:
       - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672
     command: ["npm", "run", "worker:messaging:prod"]
+    networks:
+      - default
+      - observability
 
   scraper:
     build: ./n8n-workflows/scraper-service
@@ -157,3 +169,8 @@ volumes:
   n8n_data:
   scraper_cache:
   clickhouse_data:
+
+networks:
+  observability:
+    external: true
+    name: mainlogic-observability

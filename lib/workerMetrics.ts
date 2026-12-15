@@ -1,5 +1,5 @@
 import http from "node:http";
-import { Registry, Counter } from "prom-client";
+import { Registry, Counter, Histogram } from "prom-client";
 
 export type WorkerName = "location" | "notifications" | "messaging";
 
@@ -7,6 +7,7 @@ function createWorkerRegistry(worker: WorkerName): {
   registry: Registry;
   queueJobsTotal: Counter;
   queueFailuresTotal: Counter;
+  queueJobDuration: Histogram;
   proximityMatchesTotal?: Counter;
   notificationsSentTotal?: Counter;
   notificationsFailedTotal?: Counter;
@@ -27,14 +28,22 @@ function createWorkerRegistry(worker: WorkerName): {
     registers: [registry],
   });
 
+  const queueJobDuration = new Histogram({
+    name: "queue_job_duration_seconds",
+    help: "Queue job processing duration in seconds",
+    labelNames: ["worker"],
+    registers: [registry],
+  });
+
   const out: {
     registry: Registry;
     queueJobsTotal: Counter;
     queueFailuresTotal: Counter;
+    queueJobDuration: Histogram;
     proximityMatchesTotal?: Counter;
     notificationsSentTotal?: Counter;
     notificationsFailedTotal?: Counter;
-  } = { registry, queueJobsTotal, queueFailuresTotal };
+  } = { registry, queueJobsTotal, queueFailuresTotal, queueJobDuration };
 
   if (worker === "location") {
     out.proximityMatchesTotal = new Counter({
@@ -65,9 +74,12 @@ export function createWorkerMetrics(worker: WorkerName): {
   startMetricsServer(port: number): void;
   incQueueProcessed(): void;
   incQueueFailed(): void;
+  startQueueJob(): () => void;
   incProximityMatches(): void;
   incNotificationsSent(): void;
   incNotificationsFailed(): void;
+  getMetricsContent(): Promise<string>;
+  getContentType(): string;
 } {
   const m = createWorkerRegistry(worker);
 
@@ -97,6 +109,16 @@ export function createWorkerMetrics(worker: WorkerName): {
       m.queueFailuresTotal.inc({ worker });
       m.queueJobsTotal.inc({ worker, result: "failed" });
     },
+    startQueueJob() {
+      const startedAt = process.hrtime.bigint();
+      let finished = false;
+      return () => {
+        if (finished) return;
+        finished = true;
+        const durationSeconds = Number(process.hrtime.bigint() - startedAt) / 1e9;
+        m.queueJobDuration.observe({ worker }, durationSeconds);
+      };
+    },
     incProximityMatches() {
       m.proximityMatchesTotal?.inc({ worker });
     },
@@ -105,6 +127,12 @@ export function createWorkerMetrics(worker: WorkerName): {
     },
     incNotificationsFailed() {
       m.notificationsFailedTotal?.inc();
+    },
+    getMetricsContent() {
+      return m.registry.metrics();
+    },
+    getContentType() {
+      return m.registry.contentType;
     },
   };
 }

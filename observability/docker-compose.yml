@@ -1,0 +1,38 @@
+services:
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    container_name: mainlogic-prometheus
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    networks:
+      - observability
+
+  node-exporter:
+    image: prom/node-exporter:v1.9.0
+    container_name: mainlogic-node-exporter
+    restart: unless-stopped
+    command:
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --path.rootfs=/host
+      - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|var/lib/docker/.+)(/$|/.+)
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host:ro,rslave
+    networks:
+      - observability
+
+volumes:
+  prometheus_data:
+
+networks:
+  observability:
+    external: true
+    name: mainlogic-observability

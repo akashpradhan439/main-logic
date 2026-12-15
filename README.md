@@ -239,4 +239,34 @@ docker compose -f docker-compose.prod.yml logs -f --tail=0 api | grep --line-buf
 
 ---
 
+## Observability
 
+Prometheus and Node Exporter run as a separate Compose project under
+`observability/`; the app deployment pipeline does not manage or restart this
+stack. Create the shared Docker network once, then start each project
+independently:
+
+```bash
+docker network create mainlogic-observability
+docker compose -f docker-compose.prod.yml up -d --build
+docker compose -f observability/docker-compose.yml up -d
+```
+
+Prometheus scrapes the API (`api:3000`), location worker
+(`worker-location:9091`), notifications worker (`worker-notifications:9092`),
+messaging worker (`worker-messaging:9093`), and Node Exporter
+(`node-exporter:9100`) on the private shared Docker network. Its TSDB uses a
+persistent named volume with 15-day retention. Neither metrics endpoints nor
+Prometheus/Node Exporter ports are published on the host. Nginx denies public
+`/metrics` requests; use private network access to query Prometheus.
+
+Node Exporter collects host OS metrics, not per-container resource usage.
+Application counters are in-memory and reset on process restarts; use
+Prometheus `rate()`/`increase()` to account for counter resets. API exports
+`http_requests_total`, `http_errors_total` (responses outside the 2xx range), and
+`http_request_duration_seconds`, using method, Fastify route template, and
+status-code labels only—never raw paths, query strings, or user data. Requests
+to `/metrics` are excluded. See [`deploy/README.md`](deploy/README.md) for
+lifecycle and operational details.
+
+---

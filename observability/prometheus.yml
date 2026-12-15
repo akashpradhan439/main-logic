@@ -1,0 +1,34 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: api
+    static_configs:
+      - targets: ["api:3000"]
+        labels:
+          service: api
+
+  - job_name: worker-location
+    static_configs:
+      - targets: ["worker-location:9091"]
+        labels:
+          service: worker-location
+
+  - job_name: worker-notifications
+    static_configs:
+      - targets: ["worker-notifications:9092"]
+        labels:
+          service: worker-notifications
+
+  - job_name: worker-messaging
+    static_configs:
+      - targets: ["worker-messaging:9093"]
+        labels:
+          service: worker-messaging
+
+  - job_name: node-exporter
+    static_configs:
+      - targets: ["node-exporter:9100"]
+        labels:
+          service: node-exporter

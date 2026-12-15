@@ -1,6 +1,65 @@
-import { Registry, Counter } from "prom-client";
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import { Registry, Counter, Histogram } from "prom-client";
 
 const registry = new Registry();
+
+export interface HttpMetrics {
+  observe(method: string, route: string, statusCode: number, durationSeconds: number): void;
+}
+
+export function createHttpMetrics(metricsRegistry: Registry): HttpMetrics {
+  const requestsTotal = new Counter({
+    name: "http_requests_total",
+    help: "Total HTTP requests",
+    labelNames: ["method", "route", "status_code"],
+    registers: [metricsRegistry],
+  });
+  const errorsTotal = new Counter({
+    name: "http_errors_total",
+    help: "Total HTTP responses with a status code outside the 2xx range",
+    labelNames: ["method", "route", "status_code"],
+    registers: [metricsRegistry],
+  });
+  const requestDuration = new Histogram({
+    name: "http_request_duration_seconds",
+    help: "HTTP request duration in seconds",
+    labelNames: ["method", "route", "status_code"],
+    registers: [metricsRegistry],
+  });
+
+  return {
+    observe(method, route, statusCode, durationSeconds) {
+      const labels = { method, route, status_code: String(statusCode) };
+      requestsTotal.inc(labels);
+      if (statusCode < 200 || statusCode >= 300) errorsTotal.inc(labels);
+      requestDuration.observe(labels, durationSeconds);
+    },
+  };
+}
+
+const httpMetrics = createHttpMetrics(registry);
+
+export function registerHttpMetrics(
+  app: FastifyInstance,
+  metrics: HttpMetrics = httpMetrics
+): void {
+  const requestStartedAt = new WeakMap<FastifyRequest, bigint>();
+
+  app.addHook("onRequest", async (request) => {
+    requestStartedAt.set(request, process.hrtime.bigint());
+  });
+
+  app.addHook("onResponse", async (request, reply) => {
+    const route = request.routeOptions.url ?? "unmatched";
+    if (route === "/metrics") return;
+
+    const startedAt = requestStartedAt.get(request);
+    if (startedAt === undefined) return;
+
+    const durationSeconds = Number(process.hrtime.bigint() - startedAt) / 1e9;
+    metrics.observe(request.method, route, reply.statusCode, durationSeconds);
+  });
+}
 
 export const locationUpdatesTotal = new Counter({
   name: "location_updates_total",
