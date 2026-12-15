@@ -139,7 +139,7 @@ services:
       - /opt/mainlogic/certbot/www:/var/www/certbot
 
   clickhouse:
-    image: clickhouse/clickhouse-server:alpine
+    image: clickhouse/clickhouse-server:head-alpine
     container_name: mainlogic-clickhouse
     restart: always
     ports:
