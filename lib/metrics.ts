@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyRequest, FastifyServerOptions } from "fastify";
 import { Registry, Counter, Histogram } from "prom-client";
+import { sanitizeRequestId } from "./requestId.js";
 
 /**
- * Reuse Nginx's X-Request-Id when present and generate a UUID otherwise so
- * request IDs stay unique across container restarts.
+ * Reuse Nginx's X-Request-Id when valid and generate a UUID otherwise so
+ * request IDs stay safe for AMQP shortstr (<=255 bytes), logs, and restarts.
  */
 export function getRequestIdOptions(): Pick<
   FastifyServerOptions,
@@ -14,11 +15,7 @@ export function getRequestIdOptions(): Pick<
     genReqId: (req) => {
       const header = req.headers["x-request-id"];
       const value = Array.isArray(header) ? header[0] : header;
-      if (typeof value === "string") {
-        const trimmed = value.trim();
-        if (trimmed.length > 0) return trimmed;
-      }
-      return randomUUID();
+      return sanitizeRequestId(value) ?? randomUUID();
     },
   };
 }
@@ -46,6 +43,7 @@ export function createHttpMetrics(metricsRegistry: Registry): HttpMetrics {
     name: "http_request_duration_seconds",
     help: "HTTP request duration in seconds",
     labelNames: ["method", "route", "status_code"],
+    buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25, 60],
     registers: [metricsRegistry],
   });
 

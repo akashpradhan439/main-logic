@@ -84,7 +84,7 @@
             "lastNotNull"
           ],
           "fields": "",
-          "values": true
+          "values": false
         },
         "textMode": "value_and_name",
         "wideLayout": true
@@ -826,6 +826,17 @@
           "legendFormat": "Notifications failed",
           "range": true,
           "refId": "I"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "editorMode": "code",
+          "expr": "sum(rate(location_updates_publish_failures_total[5m]))",
+          "legendFormat": "Location publish failures",
+          "range": true,
+          "refId": "J"
         }
       ],
       "title": "Business Events Rate",

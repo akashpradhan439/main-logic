@@ -104,7 +104,7 @@
             "uid": "loki"
           },
           "editorMode": "code",
-          "expr": "sum by (service) (count_over_time({service=~\"$service\"} |~ \"${request_id}\" |~ \"(?i)${search}\" [$__interval]))",
+          "expr": "sum by (service) (count_over_time({service=~\"$service\"} |= \"${request_id}\" |~ \"(?i)${search:regex}\" [$__interval]))",
           "legendFormat": "{{service}}",
           "queryType": "range",
           "refId": "A"
@@ -143,7 +143,7 @@
             "uid": "loki"
           },
           "editorMode": "code",
-          "expr": "{service=~\"$service\"} |~ \"${request_id}\" |~ \"(?i)${search}\"",
+          "expr": "{service=~\"$service\"} |= \"${request_id}\" |~ \"(?i)${search:regex}\"",
           "queryType": "range",
           "refId": "A"
         }

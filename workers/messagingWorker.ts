@@ -69,7 +69,8 @@ async function getSenderName(userId: string): Promise<string> {
 }
 
 async function sendMessageNotification(
-  event: NewMessageEvent
+  event: NewMessageEvent,
+  requestId: string
 ): Promise<{ sent: boolean; reason?: string; statusCode?: number }> {
   const provider = getApnProvider();
   if (!provider) {
@@ -81,6 +82,7 @@ async function sendMessageNotification(
     log.info(
       {
         event: "notification_skipped",
+        requestId,
         userId: event.recipientId,
         reason: "no_device_token",
       },
@@ -123,6 +125,7 @@ async function sendMessageNotification(
       log.error(
         {
           event: "notification_failed",
+          requestId,
           userId: event.recipientId,
           provider: "apns",
           statusCode: rawStatus,
@@ -141,6 +144,7 @@ async function sendMessageNotification(
     log.info(
       {
         event: "notification_sent",
+        requestId,
         userId: event.recipientId,
         type: "new_message",
         provider: "apns",
@@ -153,6 +157,7 @@ async function sendMessageNotification(
     log.error(
       {
         event: "notification_error",
+        requestId,
         userId: event.recipientId,
         provider: "apns",
         messageId: event.messageId,
@@ -249,7 +254,7 @@ async function main() {
         let delivered = false;
 
         while (attempt <= maxAttempts) {
-          const { sent, reason, statusCode } = await sendMessageNotification(event);
+          const { sent, reason, statusCode } = await sendMessageNotification(event, requestId);
 
           if (sent) {
             metrics.incNotificationsSent();

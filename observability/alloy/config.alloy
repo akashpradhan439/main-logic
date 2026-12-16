@@ -32,6 +32,13 @@ discovery.relabel "docker_logs" {
     source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
     target_label  = "project"
   }
+}
+
+// __meta_docker_container_log_stream is attached per log entry at read time by
+// loki.source.docker, so keep it in a separate relabel_rules block after targets
+// have already been filtered by discovery.relabel.docker_logs.output.
+discovery.relabel "docker_stream" {
+  targets = []
 
   rule {
     source_labels = ["__meta_docker_container_log_stream"]
@@ -41,8 +48,8 @@ discovery.relabel "docker_logs" {
 
 loki.source.docker "containers" {
   host          = "unix:///var/run/docker.sock"
-  targets       = discovery.docker.containers.targets
-  relabel_rules = discovery.relabel.docker_logs.rules
+  targets       = discovery.relabel.docker_logs.output
+  relabel_rules = discovery.relabel.docker_stream.rules
   forward_to    = [loki.process.mainlogic_logs.receiver]
 }
 
@@ -66,7 +73,7 @@ loki.process "mainlogic_logs" {
 
   stage.template {
     source   = "correlation_id"
-    template = "{{ or .requestId .reqId .nginx_request_id }}"
+    template = "{{ or .requestId .reqId .nginx_request_id \"\" }}"
   }
 
   stage.structured_metadata {

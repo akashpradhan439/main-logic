@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import amqp, { type Channel, type ChannelModel, type ConsumeMessage } from "amqplib";
 import { config } from "../config.js";
+import { sanitizeRequestId } from "./requestId.js";
 
 export interface LocationUpdatedEvent {
   userId: string;
@@ -68,39 +69,27 @@ type RabbitLogger = {
   error: (obj: object, msg?: string) => void;
 };
 
-function normalizeRequestId(value: unknown): string | undefined {
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    return trimmed.length > 0 ? trimmed : undefined;
-  }
-  if (Buffer.isBuffer(value)) {
-    const trimmed = value.toString("utf8").trim();
-    return trimmed.length > 0 ? trimmed : undefined;
-  }
-  return undefined;
-}
-
 /**
  * Resolve a request correlation ID from AMQP headers, correlationId, or payload,
- * falling back to a unique UUID when no upstream ID was attached.
+ * falling back to a unique UUID when no valid upstream ID was attached.
  */
 export function extractWorkerRequestId(
   msg: Pick<ConsumeMessage, "properties">,
   payload?: unknown,
   fallback?: string
 ): string {
-  const headerId = normalizeRequestId(msg.properties?.headers?.requestId);
+  const headerId = sanitizeRequestId(msg.properties?.headers?.requestId);
   if (headerId) return headerId;
 
-  const correlationId = normalizeRequestId(msg.properties?.correlationId);
+  const correlationId = sanitizeRequestId(msg.properties?.correlationId);
   if (correlationId) return correlationId;
 
   if (payload && typeof payload === "object" && "requestId" in payload) {
-    const payloadId = normalizeRequestId((payload as { requestId?: unknown }).requestId);
+    const payloadId = sanitizeRequestId((payload as { requestId?: unknown }).requestId);
     if (payloadId) return payloadId;
   }
 
-  return fallback ?? randomUUID();
+  return sanitizeRequestId(fallback) ?? randomUUID();
 }
 
 export async function publishJsonEvent<T extends { requestId?: string }>(params: {

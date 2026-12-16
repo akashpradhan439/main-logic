@@ -135,6 +135,10 @@ async function main() {
         );
 
         if (connectedUserIds.size === 0) {
+          log.info(
+            { ...logCtx, event: "location_worker_processed", userId },
+            "Processed location.updated message"
+          );
           metrics.incQueueProcessed();
           channel.ack(msg);
           return;

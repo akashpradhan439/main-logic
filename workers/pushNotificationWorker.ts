@@ -65,7 +65,8 @@ function buildHexOverlapAlert(recipientUserId: string, otherUserId: string): str
 }
 
 async function sendHexOverlapNotification(
-  event: HexOverlapNotificationEvent
+  event: HexOverlapNotificationEvent,
+  requestId: string
 ): Promise<{ sent: boolean; reason?: string; statusCode?: number }> {
   const provider = getApnProvider();
   if (!provider) {
@@ -77,6 +78,7 @@ async function sendHexOverlapNotification(
     log.info(
       {
         event: "notification_skipped",
+        requestId,
         userId: event.recipientUserId,
         reason: "no_device_token",
       },
@@ -104,6 +106,7 @@ async function sendHexOverlapNotification(
       log.error(
         {
           event: "notification_failed",
+          requestId,
           userId: event.recipientUserId,
           provider: "apns",
           statusCode: rawStatus,
@@ -121,6 +124,7 @@ async function sendHexOverlapNotification(
     log.info(
       {
         event: "notification_sent",
+        requestId,
         userId: event.recipientUserId,
         type: "hex_overlap",
         provider: "apns",
@@ -132,6 +136,7 @@ async function sendHexOverlapNotification(
     log.error(
       {
         event: "notification_error",
+        requestId,
         userId: event.recipientUserId,
         provider: "apns",
       },
@@ -227,7 +232,8 @@ async function main() {
 
           while (attempt <= maxAttempts) {
             const { sent, reason, statusCode } = await sendHexOverlapNotification(
-              event
+              event,
+              requestId
             );
 
             if (sent) {

@@ -32,6 +32,8 @@ test("API HTTP metrics count requests by route template and treat all 2xx as suc
       output,
       /http_request_duration_seconds_count\{method="GET",route="\/users\/:userId",status_code="200"\} 1/
     );
+    assert.match(output, /http_request_duration_seconds_bucket\{le="25",/);
+    assert.match(output, /http_request_duration_seconds_bucket\{le="60",/);
     const created = await app.inject({ method: "POST", url: "/users" });
     assert.equal(created.statusCode, 201);
 
@@ -174,7 +176,30 @@ test("Fastify request ID options reuse X-Request-Id and generate UUID fallback",
       url: "/trace-test",
       headers: { "x-request-id": "   " },
     });
-    assert.notEqual(blankHeader.json().requestId.trim(), "");
+    assert.match(
+      blankHeader.json().requestId,
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    );
+
+    const oversizedHeader = await app.inject({
+      method: "GET",
+      url: "/trace-test",
+      headers: { "x-request-id": "x".repeat(300) },
+    });
+    assert.match(
+      oversizedHeader.json().requestId,
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    );
+
+    const unsafeHeader = await app.inject({
+      method: "GET",
+      url: "/trace-test",
+      headers: { "x-request-id": "bad id with spaces" },
+    });
+    assert.match(
+      unsafeHeader.json().requestId,
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    );
   } finally {
     await app.close();
   }
@@ -199,6 +224,14 @@ test("extractWorkerRequestId resolves headers, correlationId, payload, and UUID 
   );
   assert.equal(
     extractWorkerRequestId(mkMsg({}), { requestId: "body-456" }),
+    "body-456"
+  );
+  assert.equal(
+    extractWorkerRequestId(mkMsg({ headers: { requestId: "x".repeat(300) } }), { requestId: "body-456" }),
+    "body-456"
+  );
+  assert.equal(
+    extractWorkerRequestId(mkMsg({ headers: { requestId: "bad id\n" } }), { requestId: "body-456" }),
     "body-456"
   );
   assert.match(
