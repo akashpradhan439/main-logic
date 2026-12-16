@@ -241,12 +241,15 @@ docker compose -f docker-compose.prod.yml logs -f --tail=0 api | grep --line-buf
 
 ## Observability
 
-Prometheus and Node Exporter run as a separate Compose project under
-`observability/`; the app deployment pipeline does not manage or restart this
-stack. Create the shared Docker network once, then start each project
-independently:
+Prometheus, Node Exporter, Loki, Grafana Alloy, and Grafana run as a separate
+Compose project under `observability/`; the app deployment pipeline does not
+manage or restart this stack. Create Grafana's env file once (set at least the
+required `GF_SECURITY_ADMIN_PASSWORD`), create the shared Docker network, then
+start each project independently:
 
 ```bash
+cp observability/.env.example observability/.env
+# edit observability/.env before starting Grafana
 docker network create mainlogic-observability
 docker compose -f docker-compose.prod.yml up -d --build
 docker compose -f observability/docker-compose.yml up -d
@@ -255,10 +258,15 @@ docker compose -f observability/docker-compose.yml up -d
 Prometheus scrapes the API (`api:3000`), location worker
 (`worker-location:9091`), notifications worker (`worker-notifications:9092`),
 messaging worker (`worker-messaging:9093`), and Node Exporter
-(`node-exporter:9100`) on the private shared Docker network. Its TSDB uses a
-persistent named volume with 15-day retention. Neither metrics endpoints nor
-Prometheus/Node Exporter ports are published on the host. Nginx denies public
-`/metrics` requests; use private network access to query Prometheus.
+(`node-exporter:9100`) on the private shared Docker network. Grafana Alloy
+collects logs from `mainlogic-*` containers via the Docker socket and forwards
+them to Loki (15-day retention, `request_id` correlation via structured
+metadata). Neither metrics endpoints nor Prometheus/Node
+Exporter/Loki/Alloy/Grafana ports are published on the host. Nginx denies public
+`/metrics` requests and is the only public entry point, proxying
+<https://api.zuddle.click/grafana/> to Grafana's built-in login UI. Prometheus and
+Loki are provisioned as Grafana datasources, and the Git-tracked `MainLogic
+Overview` and `MainLogic Logs` dashboards are loaded read-only.
 
 Node Exporter collects host OS metrics, not per-container resource usage.
 Application counters are in-memory and reset on process restarts; use

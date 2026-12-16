@@ -1,5 +1,27 @@
-import type { FastifyInstance, FastifyRequest } from "fastify";
+import { randomUUID } from "node:crypto";
+import type { FastifyInstance, FastifyRequest, FastifyServerOptions } from "fastify";
 import { Registry, Counter, Histogram } from "prom-client";
+
+/**
+ * Reuse Nginx's X-Request-Id when present and generate a UUID otherwise so
+ * request IDs stay unique across container restarts.
+ */
+export function getRequestIdOptions(): Pick<
+  FastifyServerOptions,
+  "genReqId"
+> {
+  return {
+    genReqId: (req) => {
+      const header = req.headers["x-request-id"];
+      const value = Array.isArray(header) ? header[0] : header;
+      if (typeof value === "string") {
+        const trimmed = value.trim();
+        if (trimmed.length > 0) return trimmed;
+      }
+      return randomUUID();
+    },
+  };
+}
 
 const registry = new Registry();
 

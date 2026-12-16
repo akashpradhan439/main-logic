@@ -5,7 +5,10 @@ import pino from "pino";
 import pg from "pg";
 import { config } from "../config.js";
 import { pool } from "../lib/db.js";
-import type { NewMessageEvent } from "../lib/rabbitmq.js";
+import {
+  type NewMessageEvent,
+  extractWorkerRequestId,
+} from "../lib/rabbitmq.js";
 import { createWorkerMetrics } from "../lib/workerMetrics.js";
 
 const log = pino({
@@ -206,13 +209,14 @@ async function main() {
     async (msg: amqp.ConsumeMessage | null) => {
       if (!msg) return;
 
-      const requestId =
-        (msg.properties.headers?.requestId as string | undefined) ?? `worker-${Date.now()}`;
+      let requestId = extractWorkerRequestId(msg);
       const logCtx = { requestId, event: "messaging_worker_received" };
       const finishJob = metrics.startQueueJob();
 
       try {
         const payload = JSON.parse(msg.content.toString()) as unknown;
+        requestId = extractWorkerRequestId(msg, payload, requestId);
+        logCtx.requestId = requestId;
 
         if (
           !payload ||
@@ -315,6 +319,17 @@ async function main() {
           // Already counted in metrics and logs above.
         }
 
+        log.info(
+          {
+            ...logCtx,
+            event: "messaging_worker_processed",
+            recipientId: event.recipientId,
+            messageId: event.messageId,
+            conversationId: event.conversationId,
+            delivered,
+          },
+          "Processed message notification"
+        );
         metrics.incQueueProcessed();
         channel.ack(msg);
       } catch (err) {

@@ -1,8 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import Fastify from "fastify";
+import type { Channel, ConsumeMessage } from "amqplib";
 import { Registry } from "prom-client";
-import { createHttpMetrics, registerHttpMetrics } from "../lib/metrics.js";
+import { createHttpMetrics, getRequestIdOptions, registerHttpMetrics } from "../lib/metrics.js";
+import { extractWorkerRequestId, publishJsonEvent } from "../lib/rabbitmq.js";
 import { createWorkerMetrics } from "../lib/workerMetrics.js";
 
 test("API HTTP metrics count requests by route template and treat all 2xx as successful", async () => {
@@ -147,4 +149,125 @@ test("worker metrics record queue outcomes and one duration observation per job"
   );
   assert.match(output, /queue_job_duration_seconds_sum\{worker="location"\} [0-9.]+/);
   assert.match(metrics.getContentType(), /text\/plain/);
+});
+
+test("Fastify request ID options reuse X-Request-Id and generate UUID fallback", async () => {
+  const app = Fastify({ logger: false, ...getRequestIdOptions() });
+  app.get("/trace-test", async (request) => ({ requestId: request.id }));
+
+  try {
+    const forwarded = await app.inject({
+      method: "GET",
+      url: "/trace-test",
+      headers: { "x-request-id": "nginx-req-9f8e7d6c" },
+    });
+    assert.equal(forwarded.json().requestId, "nginx-req-9f8e7d6c");
+
+    const generated = await app.inject({ method: "GET", url: "/trace-test" });
+    assert.match(
+      generated.json().requestId,
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    );
+
+    const blankHeader = await app.inject({
+      method: "GET",
+      url: "/trace-test",
+      headers: { "x-request-id": "   " },
+    });
+    assert.notEqual(blankHeader.json().requestId.trim(), "");
+  } finally {
+    await app.close();
+  }
+});
+
+test("extractWorkerRequestId resolves headers, correlationId, payload, and UUID fallback", () => {
+  const mkMsg = (properties: Partial<ConsumeMessage["properties"]>): Pick<ConsumeMessage, "properties"> => ({
+    properties: properties as ConsumeMessage["properties"],
+  });
+
+  assert.equal(
+    extractWorkerRequestId(mkMsg({ headers: { requestId: "hdr-123" } }), { requestId: "body-456" }),
+    "hdr-123"
+  );
+  assert.equal(
+    extractWorkerRequestId(mkMsg({ headers: { requestId: Buffer.from("buf-123") } })),
+    "buf-123"
+  );
+  assert.equal(
+    extractWorkerRequestId(mkMsg({ correlationId: "corr-123" }), { requestId: "body-456" }),
+    "corr-123"
+  );
+  assert.equal(
+    extractWorkerRequestId(mkMsg({}), { requestId: "body-456" }),
+    "body-456"
+  );
+  assert.match(
+    extractWorkerRequestId(mkMsg({})),
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  );
+});
+
+test("publishJsonEvent propagates requestId in AMQP properties and logs it on skip, failure, and error", async () => {
+  const infoLogs: Array<Record<string, unknown>> = [];
+  const errorLogs: Array<Record<string, unknown>> = [];
+  const log = {
+    info: (obj: object) => infoLogs.push(obj as Record<string, unknown>),
+    error: (obj: object) => errorLogs.push(obj as Record<string, unknown>),
+  };
+
+  await publishJsonEvent({
+    routingKey: "location.updated",
+    eventName: "location.updated",
+    event: { userId: "u1", requestId: "req-skip-1" },
+    logFields: { userId: "u1" },
+    log,
+    channelOverride: null,
+  });
+  assert.equal(infoLogs[0]?.event, "rabbit_skip");
+  assert.equal(infoLogs[0]?.requestId, "req-skip-1");
+
+  let capturedOptions: Record<string, unknown> | undefined;
+  let capturedBody: Record<string, unknown> | undefined;
+  const falseChannel = {
+    publish(_exchange: string, _rk: string, payload: Buffer, options: Record<string, unknown>) {
+      capturedBody = JSON.parse(payload.toString()) as Record<string, unknown>;
+      capturedOptions = options;
+      return false;
+    },
+  } as unknown as Channel;
+
+  const ok = await publishJsonEvent({
+    routingKey: "messaging.new",
+    eventName: "messaging.new",
+    event: { messageId: "m1", requestId: "req-fail-2" },
+    logFields: { messageId: "m1" },
+    log,
+    channelOverride: falseChannel,
+  });
+  assert.equal(ok, false);
+  assert.equal(capturedBody?.requestId, "req-fail-2");
+  assert.equal(capturedOptions?.correlationId, "req-fail-2");
+  assert.deepEqual(capturedOptions?.headers, { requestId: "req-fail-2" });
+  assert.equal(errorLogs[0]?.requestId, "req-fail-2");
+  assert.equal(errorLogs[0]?.success, false);
+
+  const throwingChannel = {
+    publish() {
+      throw new Error("channel closed");
+    },
+  } as unknown as Channel;
+
+  await assert.rejects(
+    publishJsonEvent({
+      routingKey: "notification.hex_overlap",
+      eventName: "notification.hex_overlap",
+      event: { recipientUserId: "u2", requestId: "req-err-3" },
+      logFields: { recipientUserId: "u2" },
+      log,
+      channelOverride: throwingChannel,
+    }),
+    /channel closed/
+  );
+  assert.equal(errorLogs[1]?.requestId, "req-err-3");
+  assert.equal(errorLogs[1]?.success, false);
 });

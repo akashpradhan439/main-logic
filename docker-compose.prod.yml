@@ -137,6 +137,9 @@ services:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
       - /opt/mainlogic/certbot/conf:/etc/letsencrypt
       - /opt/mainlogic/certbot/www:/var/www/certbot
+    networks:
+      - default
+      - observability
 
   clickhouse:
     image: clickhouse/clickhouse-server:head-alpine

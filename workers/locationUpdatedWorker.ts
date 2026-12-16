@@ -6,6 +6,7 @@ import { config } from "../config.js";
 import { pool } from "../lib/db.js";
 import {
   type LocationUpdatedEvent,
+  extractWorkerRequestId,
   publishHexOverlapNotification,
 } from "../lib/rabbitmq.js";
 import { createWorkerMetrics } from "../lib/workerMetrics.js";
@@ -91,13 +92,14 @@ async function main() {
     async (msg: amqp.ConsumeMessage | null) => {
       if (!msg) return;
 
-      const requestId =
-        (msg.properties.headers?.requestId as string | undefined) ?? `worker-${Date.now()}`;
+      let requestId = extractWorkerRequestId(msg);
       const logCtx = { requestId, event: "location_worker_received" };
       const finishJob = metrics.startQueueJob();
 
       try {
         const payload = JSON.parse(msg.content.toString()) as unknown;
+        requestId = extractWorkerRequestId(msg, payload, requestId);
+        logCtx.requestId = requestId;
         const event = payload as LocationUpdatedEvent;
 
         if (!event.userId || !event.centerHex || !Array.isArray(event.neighborHexes)) {
@@ -254,6 +256,10 @@ async function main() {
           );
         }
 
+        log.info(
+          { ...logCtx, event: "location_worker_processed", userId },
+          "Processed location.updated message"
+        );
         metrics.incQueueProcessed();
         channel.ack(msg);
       } catch (err) {

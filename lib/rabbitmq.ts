@@ -1,4 +1,5 @@
-import amqp, { type Channel, type ChannelModel } from "amqplib";
+import { randomUUID } from "node:crypto";
+import amqp, { type Channel, type ChannelModel, type ConsumeMessage } from "amqplib";
 import { config } from "../config.js";
 
 export interface LocationUpdatedEvent {
@@ -62,62 +63,127 @@ export async function getChannel(): Promise<Channel | null> {
   }
 }
 
-export async function publishLocationUpdated(
-  event: LocationUpdatedEvent,
-  log: { info: (obj: object, msg?: string) => void; error: (obj: object, msg?: string) => void }
-): Promise<boolean> {
+type RabbitLogger = {
+  info: (obj: object, msg?: string) => void;
+  error: (obj: object, msg?: string) => void;
+};
+
+function normalizeRequestId(value: unknown): string | undefined {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  if (Buffer.isBuffer(value)) {
+    const trimmed = value.toString("utf8").trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Resolve a request correlation ID from AMQP headers, correlationId, or payload,
+ * falling back to a unique UUID when no upstream ID was attached.
+ */
+export function extractWorkerRequestId(
+  msg: Pick<ConsumeMessage, "properties">,
+  payload?: unknown,
+  fallback?: string
+): string {
+  const headerId = normalizeRequestId(msg.properties?.headers?.requestId);
+  if (headerId) return headerId;
+
+  const correlationId = normalizeRequestId(msg.properties?.correlationId);
+  if (correlationId) return correlationId;
+
+  if (payload && typeof payload === "object" && "requestId" in payload) {
+    const payloadId = normalizeRequestId((payload as { requestId?: unknown }).requestId);
+    if (payloadId) return payloadId;
+  }
+
+  return fallback ?? randomUUID();
+}
+
+export async function publishJsonEvent<T extends { requestId?: string }>(params: {
+  routingKey: string;
+  eventName: string;
+  event: T;
+  logFields: Record<string, unknown>;
+  log: RabbitLogger;
+  errorMessage?: string;
+  channelOverride?: Channel | null;
+}): Promise<boolean> {
+  const { routingKey, eventName, event, logFields, log, errorMessage, channelOverride } = params;
   try {
-    const ch = await getChannel();
+    const ch = channelOverride !== undefined ? channelOverride : await getChannel();
     if (!ch) {
-      log.info({ event: "rabbit_skip", userId: event.userId }, "Skipping RabbitMQ publish (location.updated)");
+      log.info(
+        { event: "rabbit_skip", ...logFields, requestId: event.requestId },
+        `Skipping RabbitMQ publish (${eventName})`
+      );
       return true;
     }
     const payload = Buffer.from(JSON.stringify(event));
-    const published = ch.publish(
-      config.rabbitExchange,
-      config.locationUpdatedRoutingKey,
-      payload,
-      {
-        persistent: true,
-        contentType: "application/json",
-        headers: event.requestId ? { requestId: event.requestId } : undefined,
-      }
-    );
+    const published = ch.publish(config.rabbitExchange, routingKey, payload, {
+      persistent: true,
+      contentType: "application/json",
+      ...(event.requestId
+        ? {
+            correlationId: event.requestId,
+            headers: { requestId: event.requestId },
+          }
+        : {}),
+    });
     if (published) {
       log.info(
         {
           event: "rabbit_publish",
-          routingKey: config.locationUpdatedRoutingKey,
-          userId: event.userId,
+          routingKey,
+          ...logFields,
           requestId: event.requestId,
           success: true,
         },
-        "location.updated published"
+        `${eventName} published`
       );
       return true;
     }
     log.error(
       {
         event: "rabbit_publish",
-        routingKey: config.locationUpdatedRoutingKey,
-        userId: event.userId,
+        routingKey,
+        ...logFields,
+        requestId: event.requestId,
         success: false,
       },
-      "Failed to publish location.updated"
+      `Failed to publish ${eventName}`
     );
     return false;
   } catch (err) {
     log.error(
       {
         event: "rabbit_publish",
-        routingKey: config.locationUpdatedRoutingKey,
-        userId: event.userId,
+        routingKey,
+        ...logFields,
+        requestId: event.requestId,
         success: false,
+        err,
       },
-      "RabbitMQ publish error"
+      errorMessage ?? "RabbitMQ publish error"
     );
     throw err;
   }
+}
+
+export async function publishLocationUpdated(
+  event: LocationUpdatedEvent,
+  log: RabbitLogger
+): Promise<boolean> {
+  return publishJsonEvent({
+    routingKey: config.locationUpdatedRoutingKey,
+    eventName: "location.updated",
+    event,
+    logFields: { userId: event.userId },
+    log,
+  });
 }
 
 export function scheduleLocationUpdatedRetry(
@@ -205,124 +271,37 @@ export function scheduleLocationUpdatedRetry(
 
 export async function publishHexOverlapNotification(
   event: HexOverlapNotificationEvent,
-  log: { info: (obj: object, msg?: string) => void; error: (obj: object, msg?: string) => void }
+  log: RabbitLogger
 ): Promise<boolean> {
-  try {
-    const ch = await getChannel();
-    if (!ch) {
-      log.info({ event: "rabbit_skip", recipientUserId: event.recipientUserId }, "Skipping RabbitMQ publish (notification.hex_overlap)");
-      return true;
-    }
-    const payload = Buffer.from(JSON.stringify(event));
-    const published = ch.publish(
-      config.rabbitExchange,
-      config.notificationRoutingKey,
-      payload,
-      {
-        persistent: true,
-        contentType: "application/json",
-        headers: event.requestId ? { requestId: event.requestId } : undefined,
-      }
-    );
-    if (published) {
-      log.info(
-        {
-          event: "rabbit_publish",
-          routingKey: config.notificationRoutingKey,
-          recipientUserId: event.recipientUserId,
-          otherUserId: event.otherUserId,
-          requestId: event.requestId,
-          success: true,
-        },
-        "notification.hex_overlap published"
-      );
-      return true;
-    }
-    log.error(
-      {
-        event: "rabbit_publish",
-        routingKey: config.notificationRoutingKey,
-        recipientUserId: event.recipientUserId,
-        success: false,
-      },
-      "Failed to publish notification.hex_overlap"
-    );
-    return false;
-  } catch (err) {
-    log.error(
-      {
-        event: "rabbit_publish",
-        routingKey: config.notificationRoutingKey,
-        recipientUserId: event.recipientUserId,
-        success: false,
-      },
-      "RabbitMQ publish error"
-    );
-    throw err;
-  }
+  return publishJsonEvent({
+    routingKey: config.notificationRoutingKey,
+    eventName: "notification.hex_overlap",
+    event,
+    logFields: {
+      recipientUserId: event.recipientUserId,
+      otherUserId: event.otherUserId,
+    },
+    log,
+  });
 }
 
 export async function publishNewMessage(
   event: NewMessageEvent,
-  log: { info: (obj: object, msg?: string) => void; error: (obj: object, msg?: string) => void }
+  log: RabbitLogger
 ): Promise<boolean> {
-  try {
-    const ch = await getChannel();
-    if (!ch) {
-      log.info({ event: "rabbit_skip", conversationId: event.conversationId }, "Skipping RabbitMQ publish (messaging.new)");
-      return true;
-    }
-    const payload = Buffer.from(JSON.stringify(event));
-    const published = ch.publish(
-      config.rabbitExchange,
-      config.messagingRoutingKey,
-      payload,
-      {
-        persistent: true,
-        contentType: "application/json",
-        headers: event.requestId ? { requestId: event.requestId } : undefined,
-      }
-    );
-    if (published) {
-      log.info(
-        {
-          event: "rabbit_publish",
-          routingKey: config.messagingRoutingKey,
-          conversationId: event.conversationId,
-          messageId: event.messageId,
-          senderId: event.senderId,
-          recipientId: event.recipientId,
-          requestId: event.requestId,
-          success: true,
-        },
-        "messaging.new published"
-      );
-      return true;
-    }
-    log.error(
-      {
-        event: "rabbit_publish",
-        routingKey: config.messagingRoutingKey,
-        conversationId: event.conversationId,
-        messageId: event.messageId,
-        success: false,
-      },
-      "Failed to publish messaging.new"
-    );
-    return false;
-  } catch (err) {
-    log.error(
-      {
-        event: "rabbit_publish",
-        routingKey: config.messagingRoutingKey,
-        conversationId: event.conversationId,
-        messageId: event.messageId,
-        success: false,
-      },
-      "RabbitMQ publish error for messaging.new"
-    );
-    throw err;
-  }
+  return publishJsonEvent({
+    routingKey: config.messagingRoutingKey,
+    eventName: "messaging.new",
+    event,
+    logFields: {
+      conversationId: event.conversationId,
+      messageId: event.messageId,
+      senderId: event.senderId,
+      recipientId: event.recipientId,
+    },
+    log,
+    errorMessage: "RabbitMQ publish error for messaging.new",
+  });
 }
 
 export async function closeRabbitMQ(): Promise<void> {

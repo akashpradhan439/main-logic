@@ -5,7 +5,10 @@ import pino from "pino";
 import pg from "pg";
 import { config } from "../config.js";
 import { pool } from "../lib/db.js";
-import type { HexOverlapNotificationEvent } from "../lib/rabbitmq.js";
+import {
+  type HexOverlapNotificationEvent,
+  extractWorkerRequestId,
+} from "../lib/rabbitmq.js";
 import { createWorkerMetrics } from "../lib/workerMetrics.js";
 
 const log = pino({
@@ -184,13 +187,14 @@ async function main() {
     async (msg: amqp.ConsumeMessage | null) => {
       if (!msg) return;
 
-      const requestId =
-        (msg.properties.headers?.requestId as string | undefined) ?? `worker-${Date.now()}`;
+      let requestId = extractWorkerRequestId(msg);
       const logCtx = { requestId, event: "notification_received" };
       const finishJob = metrics.startQueueJob();
 
       try {
         const payload = JSON.parse(msg.content.toString()) as unknown;
+        requestId = extractWorkerRequestId(msg, payload, requestId);
+        logCtx.requestId = requestId;
 
         if (
           !payload ||
@@ -297,6 +301,15 @@ async function main() {
           );
         }
 
+        log.info(
+          {
+            ...logCtx,
+            event: "notification_processed",
+            userId: event.recipientUserId,
+            type: event.notificationType,
+          },
+          "Processed notification message"
+        );
         metrics.incQueueProcessed();
         channel.ack(msg);
       } catch (err) {

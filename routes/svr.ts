@@ -38,6 +38,7 @@ export default async function svrRoutes(app: FastifyInstance) {
 
   // ─── POST /svr/backup/evaluate — OPRF evaluation for backup creation ──────
   app.post("/svr/backup/evaluate", async (req: FastifyRequest, reply: FastifyReply) => {
+    const requestId = req.id;
     if (!config.svrEnabled) {
       return reply.status(503).send({ error: "SVR is currently disabled." });
     }
@@ -58,7 +59,7 @@ export default async function svrRoutes(app: FastifyInstance) {
       const blindedElement = Buffer.from(parsed.data.blinded_element, "base64");
       const evaluated = await oprfEvaluate(blindedElement, oprfSeed);
 
-      req.log.info({ event: "svr_backup_evaluate", userId: user.sub }, "SVR backup OPRF evaluation completed");
+      req.log.info({ event: "svr_backup_evaluate", userId: user.sub, requestId }, "SVR backup OPRF evaluation completed");
 
       return reply.status(200).send({
         evaluated_element: Buffer.from(evaluated).toString("base64")
@@ -67,7 +68,7 @@ export default async function svrRoutes(app: FastifyInstance) {
       if (err instanceof AuthError) {
         return reply.status(err.status).send({ error: err.message });
       }
-      req.log.error({ err }, "SVR backup evaluate error");
+      req.log.error({ requestId, err }, "SVR backup evaluate error");
       return reply.status(500).send({ error: "Internal server error" });
     } finally {
       // H3: Zero OPRF seed from JS heap after use
@@ -77,6 +78,7 @@ export default async function svrRoutes(app: FastifyInstance) {
 
   // ─── PUT /svr/backup — Store encrypted backup blobs ───────────────────────
   app.put("/svr/backup", async (req: FastifyRequest, reply: FastifyReply) => {
+    const requestId = req.id;
     if (!config.svrEnabled) {
       return reply.status(503).send({ error: "SVR is currently disabled." });
     }
@@ -107,20 +109,21 @@ export default async function svrRoutes(app: FastifyInstance) {
 
       await updateSvrBlobs(pool, user.sub, encMasterKey, encBlob, parsed.data.version);
 
-      req.log.info({ event: "svr_backup_stored", userId: user.sub, version: parsed.data.version }, "SVR backup stored");
+      req.log.info({ event: "svr_backup_stored", userId: user.sub, version: parsed.data.version, requestId }, "SVR backup stored");
 
       return reply.status(200).send({ success: true });
     } catch (err) {
       if (err instanceof AuthError) {
         return reply.status(err.status).send({ error: err.message });
       }
-      req.log.error({ err }, "SVR backup store error");
+      req.log.error({ requestId, err }, "SVR backup store error");
       return reply.status(500).send({ error: "Internal server error" });
     }
   });
 
   // ─── POST /svr/restore/evaluate — OPRF evaluation for restore (rate-limited)
   app.post("/svr/restore/evaluate", async (req: FastifyRequest, reply: FastifyReply) => {
+    const requestId = req.id;
     if (!config.svrEnabled) {
       return reply.status(503).send({ error: "SVR is currently disabled." });
     }
@@ -145,13 +148,13 @@ export default async function svrRoutes(app: FastifyInstance) {
       
       if (wipe) {
         // M3: Log permanent wipe as a security event
-        req.log.error({ event: "svr_wipe", userId: user.sub }, "SVR backup permanently wiped after max guesses");
+        req.log.error({ event: "svr_wipe", userId: user.sub, requestId }, "SVR backup permanently wiped after max guesses");
         return reply.status(410).send({ error: "Maximum attempts reached. Backup has been permanently wiped." });
       }
       
       if (!allowed) {
         // M3: Log lockout
-        req.log.warn({ event: "svr_lockout", userId: user.sub, lockedUntil }, "SVR restore blocked — lockout in effect");
+        req.log.warn({ event: "svr_lockout", userId: user.sub, lockedUntil, requestId }, "SVR restore blocked — lockout in effect");
         return reply.status(429).send({ 
           error: "Too many failed attempts. Account temporarily locked.",
           locked_until: lockedUntil ?? null
@@ -162,7 +165,7 @@ export default async function svrRoutes(app: FastifyInstance) {
       const blindedElement = Buffer.from(parsed.data.blinded_element, "base64");
       const evaluated = await oprfEvaluate(blindedElement, oprfSeed);
 
-      req.log.info({ event: "svr_restore_evaluate", userId: user.sub, remaining }, "SVR restore OPRF evaluation completed");
+      req.log.info({ event: "svr_restore_evaluate", userId: user.sub, remaining, requestId }, "SVR restore OPRF evaluation completed");
 
       return reply.status(200).send({
         evaluated_element: Buffer.from(evaluated).toString("base64"),
@@ -174,7 +177,7 @@ export default async function svrRoutes(app: FastifyInstance) {
       if (err instanceof AuthError) {
         return reply.status(err.status).send({ error: err.message });
       }
-      req.log.error({ err }, "SVR restore evaluate error");
+      req.log.error({ requestId, err }, "SVR restore evaluate error");
       return reply.status(500).send({ error: "Internal server error" });
     } finally {
       // H3: Zero OPRF seed from JS heap after use
@@ -196,6 +199,7 @@ export default async function svrRoutes(app: FastifyInstance) {
 
   // ─── DELETE /svr/backup — User-initiated wipe ─────────────────────────────
   app.delete("/svr/backup", async (req: FastifyRequest, reply: FastifyReply) => {
+    const requestId = req.id;
     if (!config.svrEnabled) {
       return reply.status(503).send({ error: "SVR is currently disabled." });
     }
@@ -204,14 +208,14 @@ export default async function svrRoutes(app: FastifyInstance) {
       const user = verifyAccessToken(req.headers.authorization);
       await deleteSvrBackup(pool, user.sub);
 
-      req.log.info({ event: "svr_backup_deleted", userId: user.sub }, "SVR backup deleted by user");
+      req.log.info({ event: "svr_backup_deleted", userId: user.sub, requestId }, "SVR backup deleted by user");
 
       return reply.status(200).send({ success: true });
     } catch (err) {
       if (err instanceof AuthError) {
         return reply.status(err.status).send({ error: err.message });
       }
-      req.log.error({ err }, "SVR backup delete error");
+      req.log.error({ requestId, err }, "SVR backup delete error");
       return reply.status(500).send({ error: "Internal server error" });
     }
   });

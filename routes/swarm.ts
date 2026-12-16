@@ -38,6 +38,7 @@ export function createSwarmRoutes(overrides: Partial<SwarmRouteDeps> = {}) {
     // ─── POST /swarm/meetup ───────────────────────────────────────────────────
     app.post("/swarm/meetup", async (req, reply) => {
       const log = req.log;
+      const requestId = req.id;
       try {
         let userId: string;
         try {
@@ -50,12 +51,12 @@ export function createSwarmRoutes(overrides: Partial<SwarmRouteDeps> = {}) {
           throw err;
         }
 
-        log.info({ event: "swarm_meetup_start", userId }, "Starting meetup swarm");
+        log.info({ event: "swarm_meetup_start", userId, requestId }, "Starting meetup swarm");
 
         const state = await runSwarm({ userId, taskType: "meetup", db: pool, foursquareApiKey });
 
         log.info(
-          { event: "swarm_meetup_done", userId, runId: state.runId, phase: state.phase, attempts: state.attempts, provider: state.llmProvider },
+          { event: "swarm_meetup_done", userId, runId: state.runId, phase: state.phase, attempts: state.attempts, provider: state.llmProvider, requestId },
           "Meetup swarm completed"
         );
 
@@ -74,7 +75,7 @@ export function createSwarmRoutes(overrides: Partial<SwarmRouteDeps> = {}) {
           trace: state.trace,
         });
       } catch (err) {
-        log.error({ event: "swarm_meetup_error", err }, "Swarm meetup error");
+        log.error({ event: "swarm_meetup_error", requestId, err }, "Swarm meetup error");
         return reply.status(500).send({ success: false, error: req.t("common.errors.unable_to_process") });
       }
     });
@@ -82,6 +83,7 @@ export function createSwarmRoutes(overrides: Partial<SwarmRouteDeps> = {}) {
     // ─── POST /swarm/connections ───────────────────────────────────────────────
     app.post("/swarm/connections", async (req, reply) => {
       const log = req.log;
+      const requestId = req.id;
       try {
         let userId: string;
         try {
@@ -94,12 +96,12 @@ export function createSwarmRoutes(overrides: Partial<SwarmRouteDeps> = {}) {
           throw err;
         }
 
-        log.info({ event: "swarm_connections_start", userId }, "Starting connections swarm");
+        log.info({ event: "swarm_connections_start", userId, requestId }, "Starting connections swarm");
 
         const state = await runSwarm({ userId, taskType: "connections", db: pool, foursquareApiKey });
 
         log.info(
-          { event: "swarm_connections_done", userId, runId: state.runId, phase: state.phase, attempts: state.attempts },
+          { event: "swarm_connections_done", userId, runId: state.runId, phase: state.phase, attempts: state.attempts, requestId },
           "Connections swarm completed"
         );
 
@@ -118,7 +120,7 @@ export function createSwarmRoutes(overrides: Partial<SwarmRouteDeps> = {}) {
           trace: state.trace,
         });
       } catch (err) {
-        log.error({ event: "swarm_connections_error", err }, "Swarm connections error");
+        log.error({ event: "swarm_connections_error", requestId, err }, "Swarm connections error");
         return reply.status(500).send({ success: false, error: req.t("common.errors.unable_to_process") });
       }
     });
@@ -126,6 +128,7 @@ export function createSwarmRoutes(overrides: Partial<SwarmRouteDeps> = {}) {
     // ─── GET /swarm/trace/:runId ──────────────────────────────────────────────
     app.get("/swarm/trace/:runId", async (req, reply) => {
       const log = req.log;
+      const requestId = req.id;
       try {
         let userId: string;
         try {
@@ -148,7 +151,7 @@ export function createSwarmRoutes(overrides: Partial<SwarmRouteDeps> = {}) {
           return reply.status(403).send({ success: false, error: "forbidden" });
         }
 
-        log.info({ event: "swarm_trace_fetched", userId, runId }, "Trace fetched");
+        log.info({ event: "swarm_trace_fetched", userId, runId, requestId }, "Trace fetched");
 
         return reply.status(200).send({
           success: true,
@@ -165,7 +168,7 @@ export function createSwarmRoutes(overrides: Partial<SwarmRouteDeps> = {}) {
           error: state.error,
         });
       } catch (err) {
-        log.error({ event: "swarm_trace_error", err }, "Trace fetch error");
+        log.error({ event: "swarm_trace_error", requestId, err }, "Trace fetch error");
         return reply.status(500).send({ success: false, error: req.t("common.errors.unable_to_process") });
       }
     });
@@ -173,6 +176,7 @@ export function createSwarmRoutes(overrides: Partial<SwarmRouteDeps> = {}) {
     // ─── POST /swarm/:runId/approve (Human-in-the-loop) ───────────────────────
     app.post("/swarm/:runId/approve", async (req, reply) => {
       const log = req.log;
+      const requestId = req.id;
       try {
         let userId: string;
         try {
@@ -209,7 +213,7 @@ export function createSwarmRoutes(overrides: Partial<SwarmRouteDeps> = {}) {
         });
 
         log.info(
-          { event: "swarm_human_review", userId, runId, approved: parsed.data.approved },
+          { event: "swarm_human_review", userId, runId, approved: parsed.data.approved, requestId },
           "Human review processed"
         );
 
@@ -221,7 +225,7 @@ export function createSwarmRoutes(overrides: Partial<SwarmRouteDeps> = {}) {
           trace: state.trace,
         });
       } catch (err) {
-        log.error({ event: "swarm_approve_error", err }, "Approval error");
+        log.error({ event: "swarm_approve_error", requestId, err }, "Approval error");
         return reply.status(500).send({ success: false, error: req.t("common.errors.unable_to_process") });
       }
     });

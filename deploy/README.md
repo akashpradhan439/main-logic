@@ -53,19 +53,38 @@ Then start the API and workers as usual (`npm run dev`, `npm run worker:location
 
 The API handles `SIGTERM`/`SIGINT` for graceful shutdown; systemd units use `TimeoutStopSec=30` and `KillSignal=SIGTERM`.
 
-## Metrics (independent Prometheus stack)
+## Metrics, logs & dashboards (independent observability stack)
 
 The application deployment and observability stack have separate lifecycles.
 The deployment hook only starts `docker-compose.prod.yml`; it does not upgrade,
-restart, or otherwise manage Prometheus. API and worker `/metrics` endpoints are
-available only over the shared Docker network and are not host-published.
-Nginx explicitly returns 404 for public `/metrics` paths.
+restart, or otherwise manage Prometheus, Loki, Alloy, or Grafana. API and
+worker `/metrics` endpoints are available only over the shared Docker network
+and are not host-published. Nginx explicitly returns 404 for public `/metrics`
+paths and is the only public entry point to Grafana.
 
 Create the shared network once before starting either Compose project:
 
 ```bash
 docker network create mainlogic-observability
 ```
+
+### Grafana credentials
+
+Grafana uses its built-in login form; sign-up and anonymous access are disabled.
+Create the observability env file once on the VM and replace the placeholder
+password with a strong secret:
+
+```bash
+cp observability/.env.example observability/.env
+chmod 600 observability/.env
+# edit observability/.env: GF_SECURITY_ADMIN_PASSWORD is required;
+# GF_SECURITY_ADMIN_USER and GF_SERVER_ROOT_URL are optional.
+```
+
+`GF_SECURITY_ADMIN_PASSWORD` is mandatory: Compose interpolation fails before
+Grafana can start, so the service can never boot with a default admin password.
+Compose loads `observability/.env` because the observability Compose file is the
+project file for that stack.
 
 Start or update the app as usual, then start the independent monitoring stack:
 
@@ -74,12 +93,70 @@ docker compose -f docker-compose.prod.yml up -d --build
 docker compose -f observability/docker-compose.yml up -d
 ```
 
+Open <https://api.zuddle.click/grafana/> and sign in with the credentials from
+`observability/.env`. Prometheus is provisioned as the default datasource and
+Loki is provisioned for container logs, with the Git-tracked `MainLogic Overview`
+and `MainLogic Logs` dashboards loaded read-only from
+`observability/grafana/provisioning/dashboards/`. None of Prometheus (9090),
+Loki (3100), Alloy (12345), or Grafana (3000) publishes a host port.
+
 Stop or update monitoring without touching the application:
 
 ```bash
 docker compose -f observability/docker-compose.yml down
 docker compose -f observability/docker-compose.yml pull
 docker compose -f observability/docker-compose.yml up -d
+```
+
+Prometheus retains 15 days of samples in `prometheus_data`, Loki retains 15 days
+of logs in `loki_data`, Alloy persists container read positions in `alloy_data`,
+and Grafana keeps its database in `grafana_data`. Node Exporter reports
+host-level OS metrics; it does not provide per-container resource metrics. No
+Prometheus, Loki, Alloy, Grafana, or exporter port is published on the host.
+
+### Container logs & `request_id` correlation (Loki + Alloy)
+
+Grafana Alloy mounts `/var/run/docker.sock` read-only (`user: "0"`) and collects
+stdout/stderr logs from all `mainlogic-*` containers (excluding `mainlogic-loki`
+and `mainlogic-alloy` to prevent feedback loops). Stream labels are kept
+low-cardinality (`container`, `service`, `project`, `stream`), while Nginx
+`request_id`, Fastify `reqId`, and worker `requestId` values are attached as
+Loki structured metadata (`request_id`).
+
+To trace a request across Nginx, Fastify API, and RabbitMQ workers in Grafana:
+1. Open **MainLogic Logs** (or **Explore** → **Loki**) at
+   <https://api.zuddle.click/grafana/>.
+2. Paste the `request_id` into the **Request ID** filter (or run
+   `{container=~"mainlogic-.*"} | request_id="<id>"`).
+
+Validate Alloy's configuration on the VM with:
+
+```bash
+docker run --rm \
+  -v "$PWD/observability/alloy/config.alloy:/etc/alloy/config.alloy:ro" \
+  grafana/alloy:v1.7.5 validate /etc/alloy/config.alloy
+```
+
+### Nginx changes
+
+Nginx joins both the application `default` network and
+`mainlogic-observability`, so it can reach `api:3000` and `grafana:3000`. The
+`/grafana/` location uses Docker DNS at request time; Nginx still starts cleanly
+when the observability stack is stopped, and requests return 502 until Grafana
+is available. Port 80 redirects `/grafana*` to HTTPS (in addition to the
+existing `/` redirect and ACME challenge handling); requests to `/grafana` on
+HTTPS are redirected to `/grafana/`.
+
+After editing `nginx.conf` on the VM, validate it before reloading. Mount the
+certbot directory as well, because the configuration references the production
+certificate paths:
+
+```bash
+docker run --rm \
+  -v "$PWD/nginx.conf:/etc/nginx/nginx.conf:ro" \
+  -v /opt/mainlogic/certbot/conf:/etc/letsencrypt:ro \
+  nginx:alpine nginx -t
+docker compose -f docker-compose.prod.yml exec nginx nginx -s reload
 ```
 
 Prometheus scrapes these Docker DNS targets every 15 seconds:
@@ -92,13 +169,9 @@ Prometheus scrapes these Docker DNS targets every 15 seconds:
 | `worker-messaging:9093` | `/metrics` | Queue count/failures/duration and notification outcomes |
 | `node-exporter:9100` | `/metrics` | Host OS metrics (CPU, memory, filesystem, network) |
 
-Prometheus retains 15 days of samples in the persistent `prometheus_data`
-volume. Node Exporter reports host-level OS metrics; it does not provide
-per-container resource metrics. No Prometheus or exporter port is published on
-the host. Access Prometheus from a container on `mainlogic-observability` or
-through a separately configured private access method; do not expose it
-publicly. The Node Exporter container mounts host `/proc`, `/sys`, and `/` read
-only to collect host metrics.
+Access Prometheus only from a container on `mainlogic-observability` or through
+a private access method; do not publish it publicly. The Node Exporter container
+mounts host `/proc`, `/sys`, and `/` read only to collect host metrics.
 
 Counters are in-memory and reset when an API or worker process restarts. Use
 Prometheus counter functions such as `rate()` or `increase()` to account for

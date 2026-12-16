@@ -1,0 +1,84 @@
+discovery.docker "containers" {
+  host = "unix:///var/run/docker.sock"
+}
+
+discovery.relabel "docker_logs" {
+  targets = discovery.docker.containers.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(mainlogic-.*)"
+    action        = "keep"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/mainlogic-(loki|alloy)"
+    action        = "drop"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    target_label  = "project"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_log_stream"]
+    target_label  = "stream"
+  }
+}
+
+loki.source.docker "containers" {
+  host          = "unix:///var/run/docker.sock"
+  targets       = discovery.docker.containers.targets
+  relabel_rules = discovery.relabel.docker_logs.rules
+  forward_to    = [loki.process.mainlogic_logs.receiver]
+}
+
+loki.process "mainlogic_logs" {
+  forward_to = [loki.write.loki.receiver]
+
+  // Extract correlation IDs from Fastify (reqId) and worker (requestId) JSON logs
+  // into structured metadata so high-cardinality IDs never inflate Loki streams.
+  stage.json {
+    expressions = {
+      reqId     = "reqId",
+      requestId = "requestId",
+      event     = "event",
+    }
+  }
+
+  // Extract correlation ID from Nginx access logs (request_id=<hex>).
+  stage.regex {
+    expression = "request_id=(?P<nginx_request_id>[A-Za-z0-9_-]+)"
+  }
+
+  stage.template {
+    source   = "correlation_id"
+    template = "{{ or .requestId .reqId .nginx_request_id }}"
+  }
+
+  stage.structured_metadata {
+    values = {
+      request_id = "correlation_id",
+      event      = "event",
+    }
+  }
+}
+
+loki.write "loki" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
