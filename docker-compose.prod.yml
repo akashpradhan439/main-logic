@@ -1,15 +1,14 @@
 services:
   rabbitmq:
-    image: rabbitmq:3-management
+    image: rabbitmq:3
     container_name: mainlogic-rabbitmq
     ports:
       - "5672:5672"
-      - "15672:15672"
     healthcheck:
-      test: rabbitmq-diagnostics -q ping
-      interval: 10s
-      timeout: 10s
-      retries: 10
+      test: ["CMD-SHELL", "grep -qE ':1628 [0-9A-Fa-f]+:0000 0A ' /proc/net/tcp /proc/net/tcp6"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
       start_period: 60s
     restart: always
     volumes:
