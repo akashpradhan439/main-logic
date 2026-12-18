@@ -56,22 +56,27 @@ loki.source.docker "containers" {
 loki.process "mainlogic_logs" {
   forward_to = [loki.write.loki.receiver]
 
-  // Extract correlation IDs and env from Fastify (reqId/env) and worker (requestId/env)
-  // JSON logs; keep request_id in structured metadata so high-cardinality IDs never
-  // inflate Loki streams, while keeping low-cardinality env ("dev" | "prod") as a label.
+  // Extract correlation IDs, env, and HTTP status code from Fastify (reqId/env/res.statusCode)
+  // and worker (requestId/env) JSON logs.
   stage.json {
     expressions = {
-      reqId     = "reqId",
-      requestId = "requestId",
-      event     = "event",
-      env       = "env",
+      reqId           = "reqId",
+      requestId       = "requestId",
+      event           = "event",
+      env             = "env",
+      res_status_code = "res.statusCode",
     }
   }
 
-  // Extract host, Nginx-mapped environment, and correlation ID from the end of Nginx
-  // access logs (anchored with $ so client-controlled User-Agent/Referer/URI cannot spoof them).
+  // Extract host, env=dev, and correlation ID from the end of Nginx access logs
+  // (anchored with $ so client-controlled User-Agent/Referer/URI cannot spoof them).
   stage.regex {
-    expression = "\"\\s+host=(?P<nginx_host>[^\\s]+)\\s+app_env=(?P<nginx_env>dev|prod)\\s+request_id=(?P<nginx_request_id>[A-Za-z0-9_-]+)\\s*$"
+    expression = "\"\\s+host=(?P<nginx_host>[^\\s]+)\\s+app_env=(?P<nginx_env>dev)\\s+request_id=(?P<nginx_request_id>[A-Za-z0-9_-]+)\\s*$"
+  }
+
+  // Extract HTTP status code from the fixed prefix of Nginx's `main` log format.
+  stage.regex {
+    expression = "^\\S+\\s+\\S+\\s+\\S+\\s+\\[[^\\]]+\\]\\s+\"[^\"]*\"\\s+(?P<nginx_status>[1-5][0-9]{2})\\s+\\d+\\s+"
   }
 
   stage.template {
@@ -79,11 +84,15 @@ loki.process "mainlogic_logs" {
     template = "{{ or .requestId .reqId .nginx_request_id \"\" }}"
   }
 
-  // Strictly allow only "dev" or "prod" into the Loki env stream label to prevent
-  // arbitrary JSON "env" values from other containers creating unbounded streams.
+  // Strictly allow only "dev" into the Loki env stream label.
   stage.template {
     source   = "resolved_env"
-    template = "{{ if or (eq .env \"dev\") (eq .env \"prod\") }}{{ .env }}{{ else }}{{ or .nginx_env \"\" }}{{ end }}"
+    template = "{{ if or (eq .env \"dev\") (eq .nginx_env \"dev\") }}dev{{ end }}"
+  }
+
+  stage.template {
+    source   = "status_code"
+    template = "{{ or .res_status_code .nginx_status \"\" }}"
   }
 
   stage.labels {
@@ -92,11 +101,18 @@ loki.process "mainlogic_logs" {
     }
   }
 
+  // Drop all prod and untagged logs before writing to Loki so only dev logs are stored.
+  stage.match {
+    selector = "{env!=\"dev\"}"
+    action   = "drop"
+  }
+
   stage.structured_metadata {
     values = {
-      request_id = "correlation_id",
-      event      = "event",
-      host       = "nginx_host",
+      request_id  = "correlation_id",
+      event       = "event",
+      host        = "nginx_host",
+      status_code = "status_code",
     }
   }
 }

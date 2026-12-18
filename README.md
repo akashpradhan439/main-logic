@@ -266,8 +266,9 @@ Exporter/Loki/Alloy/Grafana ports are published on the host. Nginx denies public
 `/metrics` requests and exposes Grafana exclusively on
 <https://dev.api.zuddle.click/grafana/> (serving Grafana's built-in login UI).
 Nginx injects `X-App-Env` (`dev` on `dev.api.zuddle.click`, `prod` on
-`api.zuddle.click`), and Alloy keeps all logs in Loki while tagging `env` so
-the `MainLogic Logs` dashboard defaults to `dev` traffic. Prometheus and Loki
+`api.zuddle.click`), and Alloy drops all non-`dev` logs so Loki and the
+`MainLogic Logs` dashboard store and show **dev logs only** (with a `Status`
+filter for `Non-200`, `4xx/5xx`, and `200 only`). Prometheus and Loki
 are provisioned as Grafana datasources, and the Git-tracked `MainLogic Overview`
 and `MainLogic Logs` dashboards are loaded read-only.
 

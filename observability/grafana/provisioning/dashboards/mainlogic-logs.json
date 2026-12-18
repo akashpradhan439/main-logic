@@ -15,7 +15,7 @@
       }
     ]
   },
-  "description": "Container logs collected by Grafana Alloy and stored in Loki, filtered by environment (defaulting to dev.api.zuddle.click) with request_id correlation across Nginx, Fastify API, and RabbitMQ workers.",
+  "description": "Live container logs for dev.api.zuddle.click only (Alloy drops prod and untagged logs), with HTTP status filtering (including non-200 only) and request_id correlation across Nginx, Fastify API, and RabbitMQ workers.",
   "editable": false,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 0,
@@ -32,6 +32,18 @@
       "tooltip": "Open Grafana Explore in Loki to use real-time WebSocket Live Tail for dev.api.zuddle.click",
       "type": "link",
       "url": "/grafana/explore?schemaVersion=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22loki%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22expr%22%3A%22%7Bservice%3D~%5C%22.%2B%5C%22%2C%20env%3D%5C%22dev%5C%22%7D%22%2C%22queryType%22%3A%22range%22%2C%22datasource%22%3A%7B%22type%22%3A%22loki%22%2C%22uid%22%3A%22loki%22%7D%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-15m%22%2C%22to%22%3A%22now%22%7D%7D%7D"
+    },
+    {
+      "asDropdown": false,
+      "icon": "external link",
+      "includeVars": false,
+      "keepTime": false,
+      "tags": [],
+      "targetBlank": true,
+      "title": "Open Non-200 Live Tail (Explore)",
+      "tooltip": "Open Grafana Explore in Loki filtered to non-200 HTTP responses on dev.api.zuddle.click",
+      "type": "link",
+      "url": "/grafana/explore?schemaVersion=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22loki%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22expr%22%3A%22%7Bservice%3D~%5C%22.%2B%5C%22%2C%20env%3D%5C%22dev%5C%22%7D%20%7C%20status_code%20%3D~%20%5C%22(%5B1345%5D%5B0-9%5D%7B2%7D%7C20%5B1-9%5D%7C2%5B1-9%5D%5B0-9%5D)%5C%22%22%2C%22queryType%22%3A%22range%22%2C%22datasource%22%3A%7B%22type%22%3A%22loki%22%2C%22uid%22%3A%22loki%22%7D%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-15m%22%2C%22to%22%3A%22now%22%7D%7D%7D"
     }
   ],
   "panels": [
@@ -117,7 +129,7 @@
             "uid": "loki"
           },
           "editorMode": "code",
-          "expr": "sum by (service) (count_over_time({service=~\"$service\", env=~\"$env\"} |= \"${request_id}\" |~ \"(?i)${search:regex}\" [$__interval]))",
+          "expr": "sum by (service) (count_over_time({service=~\"$service\", env=\"dev\"} |= \"${request_id}\" |~ \"(?i)${search:regex}\" | status_code =~ \"${status_filter:raw}\" [$__interval]))",
           "legendFormat": "{{service}}",
           "queryType": "range",
           "refId": "A"
@@ -131,7 +143,7 @@
         "type": "loki",
         "uid": "loki"
       },
-      "description": "Correlated logs across Nginx, Fastify API, workers, and supporting containers. Paste an X-Request-Id / reqId / requestId into the request_id filter to trace a request end-to-end.",
+      "description": "Correlated dev.api.zuddle.click logs across Nginx, Fastify API, and workers. Use the Status filter to focus on non-200 HTTP responses, or paste an X-Request-Id / reqId / requestId into Request ID to trace a request end-to-end.",
       "gridPos": {
         "h": 18,
         "w": 24,
@@ -156,7 +168,7 @@
             "uid": "loki"
           },
           "editorMode": "code",
-          "expr": "{service=~\"$service\", env=~\"$env\"} |= \"${request_id}\" |~ \"(?i)${search:regex}\"",
+          "expr": "{service=~\"$service\", env=\"dev\"} |= \"${request_id}\" |~ \"(?i)${search:regex}\" | status_code =~ \"${status_filter:raw}\"",
           "queryType": "range",
           "refId": "A"
         }
@@ -175,34 +187,38 @@
   "templating": {
     "list": [
       {
-        "allValue": ".*",
         "current": {
           "selected": true,
-          "text": "dev",
-          "value": "dev"
+          "text": "All",
+          "value": ".*"
         },
-        "includeAll": true,
-        "label": "Env",
+        "includeAll": false,
+        "label": "Status",
         "multi": false,
-        "name": "env",
+        "name": "status_filter",
         "options": [
           {
-            "selected": false,
-            "text": "All",
-            "value": "$__all"
-          },
-          {
             "selected": true,
-            "text": "dev",
-            "value": "dev"
+            "text": "All",
+            "value": ".*"
           },
           {
             "selected": false,
-            "text": "prod",
-            "value": "prod"
+            "text": "Non-200",
+            "value": "([1345][0-9]{2}|20[1-9]|2[1-9][0-9])"
+          },
+          {
+            "selected": false,
+            "text": "4xx/5xx",
+            "value": "[45][0-9]{2}"
+          },
+          {
+            "selected": false,
+            "text": "200 only",
+            "value": "200"
           }
         ],
-        "query": "dev,prod",
+        "query": "All :.*,Non-200 :([1345][0-9]{2}|20[1-9]|2[1-9][0-9]),4xx/5xx :[45][0-9]{2},200 only :200",
         "skipUrlSync": false,
         "type": "custom"
       },

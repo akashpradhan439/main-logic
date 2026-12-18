@@ -114,27 +114,30 @@ and Grafana keeps its database in `grafana_data`. Node Exporter reports
 host-level OS metrics; it does not provide per-container resource metrics. No
 Prometheus, Loki, Alloy, Grafana, or exporter port is published on the host.
 
-### Container logs & `request_id` / `dev` correlation (Loki + Alloy)
+### Container logs & `request_id` correlation (dev only, Loki + Alloy)
 
-Grafana Alloy mounts `/var/run/docker.sock` read-only (`user: "0"`) and collects
-stdout/stderr logs from all `mainlogic-*` containers (excluding `mainlogic-loki`
-and `mainlogic-alloy` to prevent feedback loops). All logs are retained in Loki.
-Stream labels are kept low-cardinality (`container`, `service`, `project`,
-`stream`, `env`), while Nginx `request_id` / `host`, Fastify `reqId`, and
-worker `requestId` values are attached as Loki structured metadata.
+Grafana Alloy mounts `/var/run/docker.sock` read-only (`user: "0"`) and reads
+stdout/stderr logs from `mainlogic-*` containers (excluding `mainlogic-loki`
+and `mainlogic-alloy` to prevent feedback loops). Only logs tagged `env="dev"`
+(originating from `dev.api.zuddle.click`) are forwarded to Loki; all `prod` and
+untagged logs are dropped in Alloy before storage. Stream labels are kept
+low-cardinality (`container`, `service`, `project`, `stream`, `env`), while Nginx
+`request_id` / `host`, HTTP `status_code`, Fastify `reqId`, and worker
+`requestId` values are attached as Loki structured metadata.
 
 Nginx maps `Host` (`dev.api.zuddle.click` → `dev`, everything else → `prod`),
 logs `host=$host app_env=$app_env`, and overwrites `X-App-Env` before proxying
 to `api:3000`. Fastify and RabbitMQ workers attach `env` (`dev` | `prod`) to
-request-scoped logs so **MainLogic Logs** defaults to `Env = dev` while still
-allowing you to switch to `prod` or `All`.
+request-scoped logs so Alloy keeps only `dev` logs and prevents spoofed headers
+on `api.zuddle.click`.
 
-To trace a request across Nginx, Fastify API, and RabbitMQ workers in Grafana:
-1. Open **MainLogic Logs** (or click **Open Live Tail (Explore)**) at
+To trace a dev request across Nginx, Fastify API, and RabbitMQ workers in Grafana:
+1. Open **MainLogic Logs** (or click **Open Live Tail (Explore)** /
+   **Open Non-200 Live Tail (Explore)**) at
    <https://dev.api.zuddle.click/grafana/>.
-2. Keep `Env = dev` for `dev.api.zuddle.click` traffic (or switch to `All`), and
-   paste the `request_id` into the **Request ID** filter (or run
-   `{container=~"mainlogic-.*", env="dev"} | request_id="<id>"`).
+2. Use the **Status** filter (`All`, `Non-200`, `4xx/5xx`, `200 only`) to narrow
+   to non-200 HTTP responses, and paste the `request_id` into the **Request ID**
+   filter (or run `{container=~"mainlogic-.*", env="dev"} | request_id="<id>"`).
 
 Validate Alloy's configuration on the VM with:
 
