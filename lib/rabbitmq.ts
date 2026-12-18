@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import amqp, { type Channel, type ChannelModel, type ConsumeMessage } from "amqplib";
 import { config } from "../config.js";
-import { sanitizeRequestId } from "./requestId.js";
+import { type AppEnv, normalizeAppEnv, sanitizeRequestId } from "./requestId.js";
 
 export interface LocationUpdatedEvent {
   userId: string;
@@ -11,6 +11,7 @@ export interface LocationUpdatedEvent {
   previousNeighborHexes: string[] | null;
   updatedAt: string;
   requestId?: string;
+  env?: AppEnv;
 }
 
 export interface HexOverlapNotificationEvent {
@@ -19,6 +20,7 @@ export interface HexOverlapNotificationEvent {
   overlapHex: string;
   notificationType: "hex_overlap";
   requestId?: string;
+  env?: AppEnv;
 }
 
 export interface NewMessageEvent {
@@ -31,6 +33,7 @@ export interface NewMessageEvent {
   attachmentType: string | null;
   createdAt: string;
   requestId?: string;
+  env?: AppEnv;
 }
 
 let connection: ChannelModel | null = null;
@@ -92,7 +95,26 @@ export function extractWorkerRequestId(
   return sanitizeRequestId(fallback) ?? randomUUID();
 }
 
-export async function publishJsonEvent<T extends { requestId?: string }>(params: {
+/**
+ * Resolve an environment tag ("dev" | "prod") from AMQP headers or payload.
+ */
+export function extractWorkerAppEnv(
+  msg: Pick<ConsumeMessage, "properties">,
+  payload?: unknown,
+  fallback?: AppEnv
+): AppEnv | undefined {
+  const headerEnv = normalizeAppEnv(msg.properties?.headers?.env);
+  if (headerEnv) return headerEnv;
+
+  if (payload && typeof payload === "object" && "env" in payload) {
+    const payloadEnv = normalizeAppEnv((payload as { env?: unknown }).env);
+    if (payloadEnv) return payloadEnv;
+  }
+
+  return normalizeAppEnv(fallback);
+}
+
+export async function publishJsonEvent<T extends { requestId?: string; env?: AppEnv }>(params: {
   routingKey: string;
   eventName: string;
   event: T;
@@ -102,25 +124,25 @@ export async function publishJsonEvent<T extends { requestId?: string }>(params:
   channelOverride?: Channel | null;
 }): Promise<boolean> {
   const { routingKey, eventName, event, logFields, log, errorMessage, channelOverride } = params;
+  const envFields = event.env ? { env: event.env } : {};
   try {
     const ch = channelOverride !== undefined ? channelOverride : await getChannel();
     if (!ch) {
       log.info(
-        { event: "rabbit_skip", ...logFields, requestId: event.requestId },
+        { event: "rabbit_skip", ...logFields, ...envFields, requestId: event.requestId },
         `Skipping RabbitMQ publish (${eventName})`
       );
       return true;
     }
     const payload = Buffer.from(JSON.stringify(event));
+    const amqpHeaders: Record<string, string> = {};
+    if (event.requestId) amqpHeaders.requestId = event.requestId;
+    if (event.env) amqpHeaders.env = event.env;
     const published = ch.publish(config.rabbitExchange, routingKey, payload, {
       persistent: true,
       contentType: "application/json",
-      ...(event.requestId
-        ? {
-            correlationId: event.requestId,
-            headers: { requestId: event.requestId },
-          }
-        : {}),
+      ...(event.requestId ? { correlationId: event.requestId } : {}),
+      ...(Object.keys(amqpHeaders).length > 0 ? { headers: amqpHeaders } : {}),
     });
     if (published) {
       log.info(
@@ -128,6 +150,7 @@ export async function publishJsonEvent<T extends { requestId?: string }>(params:
           event: "rabbit_publish",
           routingKey,
           ...logFields,
+          ...envFields,
           requestId: event.requestId,
           success: true,
         },
@@ -140,6 +163,7 @@ export async function publishJsonEvent<T extends { requestId?: string }>(params:
         event: "rabbit_publish",
         routingKey,
         ...logFields,
+        ...envFields,
         requestId: event.requestId,
         success: false,
       },
@@ -152,6 +176,7 @@ export async function publishJsonEvent<T extends { requestId?: string }>(params:
         event: "rabbit_publish",
         routingKey,
         ...logFields,
+        ...envFields,
         requestId: event.requestId,
         success: false,
         err,

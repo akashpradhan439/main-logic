@@ -15,12 +15,25 @@
       }
     ]
   },
-  "description": "Container logs collected by Grafana Alloy and stored in Loki, with request_id correlation across Nginx, Fastify API, and RabbitMQ workers.",
+  "description": "Container logs collected by Grafana Alloy and stored in Loki, filtered by environment (defaulting to dev.api.zuddle.click) with request_id correlation across Nginx, Fastify API, and RabbitMQ workers.",
   "editable": false,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 0,
   "id": null,
-  "links": [],
+  "links": [
+    {
+      "asDropdown": false,
+      "icon": "external link",
+      "includeVars": false,
+      "keepTime": false,
+      "tags": [],
+      "targetBlank": true,
+      "title": "Open Live Tail (Explore)",
+      "tooltip": "Open Grafana Explore in Loki to use real-time WebSocket Live Tail for dev.api.zuddle.click",
+      "type": "link",
+      "url": "/grafana/explore?schemaVersion=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22loki%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22expr%22%3A%22%7Bservice%3D~%5C%22.%2B%5C%22%2C%20env%3D%5C%22dev%5C%22%7D%22%2C%22queryType%22%3A%22range%22%2C%22datasource%22%3A%7B%22type%22%3A%22loki%22%2C%22uid%22%3A%22loki%22%7D%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-15m%22%2C%22to%22%3A%22now%22%7D%7D%7D"
+    }
+  ],
   "panels": [
     {
       "datasource": {
@@ -104,7 +117,7 @@
             "uid": "loki"
           },
           "editorMode": "code",
-          "expr": "sum by (service) (count_over_time({service=~\"$service\"} |= \"${request_id}\" |~ \"(?i)${search:regex}\" [$__interval]))",
+          "expr": "sum by (service) (count_over_time({service=~\"$service\", env=~\"$env\"} |= \"${request_id}\" |~ \"(?i)${search:regex}\" [$__interval]))",
           "legendFormat": "{{service}}",
           "queryType": "range",
           "refId": "A"
@@ -143,7 +156,7 @@
             "uid": "loki"
           },
           "editorMode": "code",
-          "expr": "{service=~\"$service\"} |= \"${request_id}\" |~ \"(?i)${search:regex}\"",
+          "expr": "{service=~\"$service\", env=~\"$env\"} |= \"${request_id}\" |~ \"(?i)${search:regex}\"",
           "queryType": "range",
           "refId": "A"
         }
@@ -152,7 +165,7 @@
       "type": "logs"
     }
   ],
-  "refresh": "10s",
+  "refresh": "5s",
   "schemaVersion": 39,
   "tags": [
     "mainlogic",
@@ -161,6 +174,38 @@
   ],
   "templating": {
     "list": [
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": "dev",
+          "value": "dev"
+        },
+        "includeAll": true,
+        "label": "Env",
+        "multi": false,
+        "name": "env",
+        "options": [
+          {
+            "selected": false,
+            "text": "All",
+            "value": "$__all"
+          },
+          {
+            "selected": true,
+            "text": "dev",
+            "value": "dev"
+          },
+          {
+            "selected": false,
+            "text": "prod",
+            "value": "prod"
+          }
+        ],
+        "query": "dev,prod",
+        "skipUrlSync": false,
+        "type": "custom"
+      },
       {
         "allValue": ".+",
         "current": {
@@ -230,10 +275,20 @@
     ]
   },
   "time": {
-    "from": "now-1h",
+    "from": "now-15m",
     "to": "now"
   },
-  "timepicker": {},
+  "timepicker": {
+    "refresh_intervals": [
+      "1s",
+      "2s",
+      "5s",
+      "10s",
+      "30s",
+      "1m",
+      "5m"
+    ]
+  },
   "timezone": "browser",
   "title": "MainLogic Logs",
   "uid": "mainlogic-logs",

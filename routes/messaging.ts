@@ -10,6 +10,7 @@ import {
   messagesSentTotal,
   messagesPublishFailuresTotal,
 } from "../lib/metrics.js";
+import { resolveAppEnv } from "../lib/requestId.js";
 import { verifyAccessToken, AuthError } from "../shared/auth.js";
 import {
   findOrCreateConversation,
@@ -528,6 +529,7 @@ export function createMessagingRoutes(
           }
 
           if (!sseSent) {
+            const appEnv = resolveAppEnv(req.headers["x-app-env"], req.headers.host);
             try {
               const published = await publishNewMessage(
                 {
@@ -540,6 +542,7 @@ export function createMessagingRoutes(
                   attachmentType: message.attachment_type,
                   createdAt: message.created_at,
                   requestId,
+                  ...(appEnv ? { env: appEnv } : {}),
                 },
                 log
               );

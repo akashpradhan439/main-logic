@@ -3,13 +3,18 @@ dotenv.config();
 
 import Fastify from "fastify";
 import { getTranslator } from "./lib/i18n.js";
-import { getRequestIdOptions, registerHttpMetrics } from "./lib/metrics.js";
+import {
+  getRequestIdOptions,
+  registerAppEnvLogger,
+  registerHttpMetrics,
+} from "./lib/metrics.js";
 
 const port = Number(process.env.PORT) || 3000;
 
 async function main() {
   const { default: registerRoutes } = await import("./routes/index.js");
   const app = Fastify({ logger: true, ...getRequestIdOptions() });
+  registerAppEnvLogger(app);
   registerHttpMetrics(app);
 
   app.addHook("onRequest", async (req) => {

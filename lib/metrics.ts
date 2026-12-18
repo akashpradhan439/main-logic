@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyRequest, FastifyServerOptions } from "fastify";
 import { Registry, Counter, Histogram } from "prom-client";
-import { sanitizeRequestId } from "./requestId.js";
+import { resolveAppEnv, sanitizeRequestId } from "./requestId.js";
 
 /**
  * Reuse Nginx's X-Request-Id when valid and generate a UUID otherwise so
@@ -18,6 +18,21 @@ export function getRequestIdOptions(): Pick<
       return sanitizeRequestId(value) ?? randomUUID();
     },
   };
+}
+
+/**
+ * Bind `env` ("dev" | "prod") on Fastify's per-request child logger from the
+ * Nginx-injected `X-App-Env` header (with `Host` fallback) so request and route
+ * logs can be filtered by subdomain in Grafana.
+ */
+export function registerAppEnvLogger(app: FastifyInstance): void {
+  app.setChildLoggerFactory((logger, bindings, opts, rawReq) => {
+    const env = resolveAppEnv(rawReq.headers["x-app-env"], rawReq.headers.host);
+    if (env) {
+      bindings.env = env;
+    }
+    return logger.child(bindings, opts);
+  });
 }
 
 const registry = new Registry();

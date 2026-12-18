@@ -6,9 +6,11 @@ import { config } from "../config.js";
 import { pool } from "../lib/db.js";
 import {
   type LocationUpdatedEvent,
+  extractWorkerAppEnv,
   extractWorkerRequestId,
   publishHexOverlapNotification,
 } from "../lib/rabbitmq.js";
+import type { AppEnv } from "../lib/requestId.js";
 import { createWorkerMetrics } from "../lib/workerMetrics.js";
 
 const log = pino({
@@ -93,13 +95,20 @@ async function main() {
       if (!msg) return;
 
       let requestId = extractWorkerRequestId(msg);
-      const logCtx = { requestId, event: "location_worker_received" };
+      let env = extractWorkerAppEnv(msg);
+      const logCtx: { requestId: string; event: string; env?: AppEnv } = {
+        requestId,
+        event: "location_worker_received",
+        ...(env ? { env } : {}),
+      };
       const finishJob = metrics.startQueueJob();
 
       try {
         const payload = JSON.parse(msg.content.toString()) as unknown;
         requestId = extractWorkerRequestId(msg, payload, requestId);
+        env = extractWorkerAppEnv(msg, payload, env);
         logCtx.requestId = requestId;
+        if (env) logCtx.env = env;
         const event = payload as LocationUpdatedEvent;
 
         if (!event.userId || !event.centerHex || !Array.isArray(event.neighborHexes)) {
@@ -218,6 +227,7 @@ async function main() {
                 overlapHex,
                 notificationType: "hex_overlap",
                 requestId,
+                ...(env ? { env } : {}),
               },
               workerLog
             );
@@ -228,6 +238,7 @@ async function main() {
                 overlapHex,
                 notificationType: "hex_overlap",
                 requestId,
+                ...(env ? { env } : {}),
               },
               workerLog
             );

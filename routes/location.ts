@@ -9,6 +9,7 @@ import {
   locationUpdatesTotal,
   locationUpdatesPublishFailuresTotal,
 } from "../lib/metrics.js";
+import { resolveAppEnv } from "../lib/requestId.js";
 import { verifyAccessToken } from "../shared/auth.js";
 import { AuthError } from "../shared/auth.js";
 import { getHexRingDistance, isValidResolution, getHexDisk } from "../shared/h3.js";
@@ -177,6 +178,7 @@ export default async function locationRoutes(app: FastifyInstance) {
       // 6️⃣ Publish location.updated event if movement >= 1 ring (timed)
       if (shouldCheckNotifications) {
         const publishStart = process.hrtime.bigint();
+        const appEnv = resolveAppEnv(req.headers["x-app-env"], req.headers.host);
         const eventPayload = {
           userId,
           centerHex: center_hex,
@@ -186,6 +188,7 @@ export default async function locationRoutes(app: FastifyInstance) {
             previousNeighborHexes.length > 0 ? previousNeighborHexes : null,
           updatedAt: new Date().toISOString(),
           requestId,
+          ...(appEnv ? { env: appEnv } : {}),
         };
 
         try {

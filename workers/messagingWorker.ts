@@ -7,8 +7,10 @@ import { config } from "../config.js";
 import { pool } from "../lib/db.js";
 import {
   type NewMessageEvent,
+  extractWorkerAppEnv,
   extractWorkerRequestId,
 } from "../lib/rabbitmq.js";
+import type { AppEnv } from "../lib/requestId.js";
 import { createWorkerMetrics } from "../lib/workerMetrics.js";
 
 const log = pino({
@@ -70,19 +72,22 @@ async function getSenderName(userId: string): Promise<string> {
 
 async function sendMessageNotification(
   event: NewMessageEvent,
-  requestId: string
+  requestId: string,
+  env?: AppEnv
 ): Promise<{ sent: boolean; reason?: string; statusCode?: number }> {
   const provider = getApnProvider();
   if (!provider) {
     return { sent: false, reason: "apns_not_configured" };
   }
 
+  const envFields = env ? { env } : {};
   const deviceToken = await getDeviceToken(event.recipientId);
   if (!deviceToken) {
     log.info(
       {
         event: "notification_skipped",
         requestId,
+        ...envFields,
         userId: event.recipientId,
         reason: "no_device_token",
       },
@@ -126,6 +131,7 @@ async function sendMessageNotification(
         {
           event: "notification_failed",
           requestId,
+          ...envFields,
           userId: event.recipientId,
           provider: "apns",
           statusCode: rawStatus,
@@ -145,6 +151,7 @@ async function sendMessageNotification(
       {
         event: "notification_sent",
         requestId,
+        ...envFields,
         userId: event.recipientId,
         type: "new_message",
         provider: "apns",
@@ -158,6 +165,7 @@ async function sendMessageNotification(
       {
         event: "notification_error",
         requestId,
+        ...envFields,
         userId: event.recipientId,
         provider: "apns",
         messageId: event.messageId,
@@ -215,13 +223,20 @@ async function main() {
       if (!msg) return;
 
       let requestId = extractWorkerRequestId(msg);
-      const logCtx = { requestId, event: "messaging_worker_received" };
+      let env = extractWorkerAppEnv(msg);
+      const logCtx: { requestId: string; event: string; env?: AppEnv } = {
+        requestId,
+        event: "messaging_worker_received",
+        ...(env ? { env } : {}),
+      };
       const finishJob = metrics.startQueueJob();
 
       try {
         const payload = JSON.parse(msg.content.toString()) as unknown;
         requestId = extractWorkerRequestId(msg, payload, requestId);
+        env = extractWorkerAppEnv(msg, payload, env);
         logCtx.requestId = requestId;
+        if (env) logCtx.env = env;
 
         if (
           !payload ||
@@ -254,7 +269,7 @@ async function main() {
         let delivered = false;
 
         while (attempt <= maxAttempts) {
-          const { sent, reason, statusCode } = await sendMessageNotification(event, requestId);
+          const { sent, reason, statusCode } = await sendMessageNotification(event, requestId, env);
 
           if (sent) {
             metrics.incNotificationsSent();

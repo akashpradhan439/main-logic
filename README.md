@@ -263,10 +263,13 @@ collects logs from `mainlogic-*` containers via the Docker socket and forwards
 them to Loki (15-day retention, `request_id` correlation via structured
 metadata). Neither metrics endpoints nor Prometheus/Node
 Exporter/Loki/Alloy/Grafana ports are published on the host. Nginx denies public
-`/metrics` requests and is the only public entry point, proxying
-<https://api.zuddle.click/grafana/> to Grafana's built-in login UI. Prometheus and
-Loki are provisioned as Grafana datasources, and the Git-tracked `MainLogic
-Overview` and `MainLogic Logs` dashboards are loaded read-only.
+`/metrics` requests and exposes Grafana exclusively on
+<https://dev.api.zuddle.click/grafana/> (serving Grafana's built-in login UI).
+Nginx injects `X-App-Env` (`dev` on `dev.api.zuddle.click`, `prod` on
+`api.zuddle.click`), and Alloy keeps all logs in Loki while tagging `env` so
+the `MainLogic Logs` dashboard defaults to `dev` traffic. Prometheus and Loki
+are provisioned as Grafana datasources, and the Git-tracked `MainLogic Overview`
+and `MainLogic Logs` dashboards are loaded read-only.
 
 Node Exporter collects host OS metrics, not per-container resource usage.
 Application counters are in-memory and reset on process restarts; use

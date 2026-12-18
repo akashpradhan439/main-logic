@@ -7,8 +7,10 @@ import { config } from "../config.js";
 import { pool } from "../lib/db.js";
 import {
   type HexOverlapNotificationEvent,
+  extractWorkerAppEnv,
   extractWorkerRequestId,
 } from "../lib/rabbitmq.js";
+import type { AppEnv } from "../lib/requestId.js";
 import { createWorkerMetrics } from "../lib/workerMetrics.js";
 
 const log = pino({
@@ -66,19 +68,22 @@ function buildHexOverlapAlert(recipientUserId: string, otherUserId: string): str
 
 async function sendHexOverlapNotification(
   event: HexOverlapNotificationEvent,
-  requestId: string
+  requestId: string,
+  env?: AppEnv
 ): Promise<{ sent: boolean; reason?: string; statusCode?: number }> {
   const provider = getApnProvider();
   if (!provider) {
     return { sent: false, reason: "apns_not_configured" };
   }
 
+  const envFields = env ? { env } : {};
   const deviceToken = await getDeviceToken(event.recipientUserId);
   if (!deviceToken) {
     log.info(
       {
         event: "notification_skipped",
         requestId,
+        ...envFields,
         userId: event.recipientUserId,
         reason: "no_device_token",
       },
@@ -107,6 +112,7 @@ async function sendHexOverlapNotification(
         {
           event: "notification_failed",
           requestId,
+          ...envFields,
           userId: event.recipientUserId,
           provider: "apns",
           statusCode: rawStatus,
@@ -125,6 +131,7 @@ async function sendHexOverlapNotification(
       {
         event: "notification_sent",
         requestId,
+        ...envFields,
         userId: event.recipientUserId,
         type: "hex_overlap",
         provider: "apns",
@@ -137,6 +144,7 @@ async function sendHexOverlapNotification(
       {
         event: "notification_error",
         requestId,
+        ...envFields,
         userId: event.recipientUserId,
         provider: "apns",
       },
@@ -193,13 +201,20 @@ async function main() {
       if (!msg) return;
 
       let requestId = extractWorkerRequestId(msg);
-      const logCtx = { requestId, event: "notification_received" };
+      let env = extractWorkerAppEnv(msg);
+      const logCtx: { requestId: string; event: string; env?: AppEnv } = {
+        requestId,
+        event: "notification_received",
+        ...(env ? { env } : {}),
+      };
       const finishJob = metrics.startQueueJob();
 
       try {
         const payload = JSON.parse(msg.content.toString()) as unknown;
         requestId = extractWorkerRequestId(msg, payload, requestId);
+        env = extractWorkerAppEnv(msg, payload, env);
         logCtx.requestId = requestId;
+        if (env) logCtx.env = env;
 
         if (
           !payload ||
@@ -233,7 +248,8 @@ async function main() {
           while (attempt <= maxAttempts) {
             const { sent, reason, statusCode } = await sendHexOverlapNotification(
               event,
-              requestId
+              requestId,
+              env
             );
 
             if (sent) {

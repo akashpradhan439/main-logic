@@ -1,10 +1,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { Writable } from "node:stream";
 import Fastify from "fastify";
 import type { Channel, ConsumeMessage } from "amqplib";
 import { Registry } from "prom-client";
-import { createHttpMetrics, getRequestIdOptions, registerHttpMetrics } from "../lib/metrics.js";
-import { extractWorkerRequestId, publishJsonEvent } from "../lib/rabbitmq.js";
+import {
+  createHttpMetrics,
+  getRequestIdOptions,
+  registerAppEnvLogger,
+  registerHttpMetrics,
+} from "../lib/metrics.js";
+import { resolveAppEnv } from "../lib/requestId.js";
+import {
+  extractWorkerAppEnv,
+  extractWorkerRequestId,
+  publishJsonEvent,
+} from "../lib/rabbitmq.js";
 import { createWorkerMetrics } from "../lib/workerMetrics.js";
 
 test("API HTTP metrics count requests by route template and treat all 2xx as successful", async () => {
@@ -303,4 +314,94 @@ test("publishJsonEvent propagates requestId in AMQP properties and logs it on sk
   );
   assert.equal(errorLogs[1]?.requestId, "req-err-3");
   assert.equal(errorLogs[1]?.success, false);
+});
+
+test("resolveAppEnv prefers trusted x-app-env and falls back to known Host headers", () => {
+  assert.equal(resolveAppEnv("dev", "api.zuddle.click"), "dev");
+  assert.equal(resolveAppEnv("PROD", "dev.api.zuddle.click"), "prod");
+  assert.equal(resolveAppEnv("staging", "dev.api.zuddle.click:443"), "dev");
+  assert.equal(resolveAppEnv(undefined, "api.zuddle.click"), "prod");
+  assert.equal(resolveAppEnv("invalid", "unknown.example.com"), undefined);
+});
+
+test("registerAppEnvLogger binds env on Fastify request logs", async () => {
+  const logLines: Array<Record<string, unknown>> = [];
+  const stream = new Writable({
+    write(chunk, _encoding, callback) {
+      for (const line of chunk.toString("utf8").split("\n")) {
+        if (line.trim()) {
+          logLines.push(JSON.parse(line) as Record<string, unknown>);
+        }
+      }
+      callback();
+    },
+  });
+
+  const app = Fastify({ logger: { level: "info", stream }, ...getRequestIdOptions() });
+  registerAppEnvLogger(app);
+  app.get("/env-test", async (request) => {
+    request.log.info({ event: "env_probe" }, "Probing env log");
+    return { ok: true };
+  });
+
+  try {
+    const devRes = await app.inject({
+      method: "GET",
+      url: "/env-test",
+      headers: { "x-app-env": "dev", host: "dev.api.zuddle.click" },
+    });
+    assert.equal(devRes.statusCode, 200);
+
+    const prodRes = await app.inject({
+      method: "GET",
+      url: "/env-test",
+      headers: { "x-app-env": "prod", host: "api.zuddle.click" },
+    });
+    assert.equal(prodRes.statusCode, 200);
+
+    const probeLogs = logLines.filter((entry) => entry.event === "env_probe");
+    assert.equal(probeLogs.length, 2);
+    assert.equal(probeLogs[0]?.env, "dev");
+    assert.equal(probeLogs[1]?.env, "prod");
+  } finally {
+    await app.close();
+  }
+});
+
+test("extractWorkerAppEnv and publishJsonEvent propagate env metadata", async () => {
+  const mkMsg = (headers?: Record<string, unknown>): Pick<ConsumeMessage, "properties"> => ({
+    properties: { headers } as ConsumeMessage["properties"],
+  });
+
+  assert.equal(extractWorkerAppEnv(mkMsg({ env: "dev" }), { env: "prod" }), "dev");
+  assert.equal(extractWorkerAppEnv(mkMsg({ env: Buffer.from("prod") })), "prod");
+  assert.equal(extractWorkerAppEnv(mkMsg({ env: "invalid" }), { env: "dev" }), "dev");
+  assert.equal(extractWorkerAppEnv(mkMsg({}), { env: "unknown" }), undefined);
+
+  const infoLogs: Array<Record<string, unknown>> = [];
+  const log = {
+    info: (obj: object) => infoLogs.push(obj as Record<string, unknown>),
+    error: () => {},
+  };
+
+  let capturedOptions: Record<string, unknown> | undefined;
+  const channel = {
+    publish(_exchange: string, _rk: string, _payload: Buffer, options: Record<string, unknown>) {
+      capturedOptions = options;
+      return true;
+    },
+  } as unknown as Channel;
+
+  const ok = await publishJsonEvent({
+    routingKey: "location.updated",
+    eventName: "location.updated",
+    event: { userId: "u1", requestId: "req-dev-1", env: "dev" },
+    logFields: { userId: "u1" },
+    log,
+    channelOverride: channel,
+  });
+
+  assert.equal(ok, true);
+  assert.deepEqual(capturedOptions?.headers, { requestId: "req-dev-1", env: "dev" });
+  assert.equal(infoLogs[0]?.env, "dev");
 });
