@@ -1,8 +1,8 @@
-# Lokaal — A Privacy-First Proximity Network, Planned by an Agent Swarm
+# Zuddle — A Privacy-First Proximity Network, Planned by an Agent Swarm
 
-Lokaal is a production-grade Fastify/TypeScript backend for a location-based, end-to-end encrypted social platform. Its centerpiece is a **4-agent AI swarm** — Planner → Researcher → Executor → Critic — that plans safe, specific, real-world meetups. Every suggestion is grounded in real connection and venue data, adversarially validated for safety and specificity, supervised by an optional human, and fully traceable.
+Zuddle is a production-grade Fastify/TypeScript backend for a location-based, end-to-end encrypted social platform. Its centerpiece is a **4-agent AI swarm** — Planner → Researcher → Executor → Critic — that plans safe, specific, real-world meetups. Every suggestion is grounded in real connection and venue data, adversarially validated for safety and specificity, supervised by an optional human, and fully traceable.
 
-Single-model AI hands you a confident answer you can't verify, can't audit, and can't trust. Lokaal's swarm refuses to surface a suggestion until four specialized agents agree it's grounded and safe.
+Single-model AI hands you a confident answer you can't verify, can't audit, and can't trust. Zuddle's swarm refuses to surface a suggestion until four specialized agents agree it's grounded and safe.
 
 ---
 
