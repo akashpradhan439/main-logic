@@ -11,9 +11,10 @@ discovery.relabel "docker_logs" {
     action        = "keep"
   }
 
+  // Only collect logs from the API/app Compose stack (drop the observability stack).
   rule {
     source_labels = ["__meta_docker_container_name"]
-    regex         = "/mainlogic-(loki|alloy)"
+    regex         = "/mainlogic-(loki|alloy|grafana|prometheus|node-exporter)"
     action        = "drop"
   }
 
