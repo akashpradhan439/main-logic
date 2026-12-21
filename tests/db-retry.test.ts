@@ -44,12 +44,16 @@ test("does not retry non-connection failures", async () => {
   assert.equal(attempts, 1);
 });
 
-test("Azure inference headers use api-key", () => {
+test("uses configured OpenAI-compatible models and headers", () => {
   const manager = new InferenceManager({
-    providerName: "azure",
     apiKey: "test-key",
-    baseURL: "https://example.services.ai.azure.com/models",
+    baseURL: "https://api.example-provider.com/v1/",
+    model: "reply-deployment",
+    toolModel: "tool-deployment",
+    defaultHeaders: { "X-Provider": "test" },
   });
 
-  assert.deepEqual(manager.getDefaultHeaders(), { "api-key": "test-key" });
+  assert.equal(manager.getModel(), "reply-deployment");
+  assert.equal(manager.getToolModel(), "tool-deployment");
+  assert.deepEqual(manager.getDefaultHeaders(), { "X-Provider": "test" });
 });

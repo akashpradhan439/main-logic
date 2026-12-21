@@ -22,6 +22,7 @@ export type InferenceConfig = {
   apiKey?: string;
   baseURL?: string;
   routingModel?: string;
+  toolModel?: string;
   model?: string;
   providerName?: string;
   defaultHeaders?: Record<string, string>;
@@ -29,7 +30,7 @@ export type InferenceConfig = {
 
 /**
  * Modular Inference Manager supporting any OpenAI-compatible endpoint
- * (Google Gemini, OpenAI, Groq, Ollama, DeepSeek, Azure Foundry, etc.).
+ * (OpenAI, Groq, Gemini-compatible endpoints, Ollama, DeepSeek, etc.).
  */
 export class InferenceManager {
   private client: OpenAI | null = null;
@@ -39,18 +40,21 @@ export class InferenceManager {
   private explicitProvider: string | undefined;
   private defaultHeaders: Record<string, string> | undefined;
   private routingModel: string;
+  private toolModel: string;
 
   constructor(cfg?: InferenceConfig) {
-    this.apiKey = cfg?.apiKey ?? config.llmApiKey;
-    this.baseURL = cfg?.baseURL ?? config.llmBaseUrl;
-    this.model = cfg?.model ?? config.llmModel;
-    this.routingModel = cfg?.routingModel ?? config.llmRoutingModel ?? this.model;
+    this.apiKey = (cfg?.apiKey ?? config.llmApiKey).trim();
+    this.baseURL = (cfg?.baseURL ?? config.llmBaseUrl).trim();
+    this.model = (cfg?.model ?? config.llmModel).trim();
+    this.routingModel = cfg?.routingModel?.trim() || this.model;
+    this.toolModel =
+      cfg?.toolModel?.trim() || config.llmToolModel.trim() || this.model;
     this.explicitProvider = cfg?.providerName;
     this.defaultHeaders = cfg?.defaultHeaders;
   }
 
   /**
-   * Detected provider name (e.g. "google", "azure", "groq", "openai", "openai-compatible", or "none")
+   * Detected provider name for provider-specific behavior.
    */
   public get provider(): string {
     if (this.explicitProvider) return this.explicitProvider;
@@ -63,7 +67,6 @@ export class InferenceManager {
     ) {
       return "google";
     }
-    if (url.includes("openai.azure.com") || url.includes("services.ai.azure.com")) return "azure";
     if (url.includes("groq.com")) return "groq";
     if (url.includes("deepseek.com")) return "deepseek";
     if (url.includes("api.openai.com")) return "openai";
@@ -79,18 +82,25 @@ export class InferenceManager {
     return this.routingModel;
   }
 
+  public getToolModel(): string {
+    return this.toolModel;
+  }
+
   public getBaseURL(): string {
     return this.baseURL;
   }
 
   public isConfigured(): boolean {
-    return !!(this.apiKey && this.baseURL);
+    return !!(
+      this.apiKey &&
+      this.baseURL &&
+      this.model &&
+      this.routingModel &&
+      this.toolModel
+    );
   }
 
   public getDefaultHeaders(): Record<string, string> | undefined {
-    if (this.provider === "azure") {
-      return { ...(this.defaultHeaders ?? {}), "api-key": this.apiKey };
-    }
     return this.defaultHeaders;
   }
 
@@ -126,7 +136,7 @@ export class InferenceManager {
     const client = this.getClient();
     if (!client) {
       throw new Error(
-        `Inference provider not configured. Please set GEMINI_API_KEY (or LLM_API_KEY) and LLM_BASE_URL.`
+        `Inference provider not configured. Please set LLM_API_KEY, LLM_BASE_URL, LLM_MODEL, and the routing/tool model identifiers (or rely on the model fallbacks).`
       );
     }
 
@@ -211,6 +221,10 @@ export function getLLMModel(): string {
 
 export function getRoutingModel(): string {
   return defaultInferenceManager.getRoutingModel();
+}
+
+export function getToolModel(): string {
+  return defaultInferenceManager.getToolModel();
 }
 
 export function isLLMConfigured(): boolean {

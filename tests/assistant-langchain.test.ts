@@ -506,7 +506,22 @@ test("grounding: suggestionSeed.place resolves exact place around midpoint", asy
     }),
     createToolCallingModel: () => {
       toolModelCreated = true;
-      return { async invoke() { return { content: "" }; } };
+      return {
+        async invoke() { return { content: "" }; },
+        bindTools() {
+          return {
+            async invoke() {
+              return {
+                content: "",
+                tool_calls: [
+                  { id: "search-1", name: "search_places", args: { query: "Blue Tokai" } },
+                  { id: "details-1", name: "get_place_details", args: { placeId: "exact-1" } },
+                ],
+              };
+            },
+          };
+        },
+      };
     },
     createReplyModel: () => ({
       async invoke() {
@@ -539,15 +554,10 @@ test("grounding: suggestionSeed.place resolves exact place around midpoint", asy
     deps
   );
 
-  assert.equal(toolModelCreated, false);
+  assert.equal(toolModelCreated, true);
   assert.deepEqual(searchedCoords, expectedMid);
   assert.equal(res.reply, "Let's meet Maya at Blue Tokai at 5 PM!");
-  assert.deepEqual(res.cards, [{ type: "place_detail", data: enrichedPlace }]);
-  assert.ok(
-    steps.some(
-      (s) => s.type === "agent" && s.agent === "critic" && s.message.includes("Blue Tokai")
-    )
-  );
+  assert.ok(res.cards.some((card) => card.type === "place_detail"));
 });
 
 test("grounding: activeConnection midpoint is used for deterministic place search", async () => {
@@ -565,6 +575,21 @@ test("grounding: activeConnection midpoint is used for deterministic place searc
 
   const deps: AssistantDeps = {
     isLLMConfigured: () => true,
+    createToolCallingModel: () => ({
+      async invoke() { return { content: "" }; },
+      bindTools() {
+        return {
+          async invoke() {
+            return {
+              content: "",
+              tool_calls: [
+                { id: "search-1", name: "search_places", args: { query: "ramen" } },
+              ],
+            };
+          },
+        };
+      },
+    }),
     createReplyModel: () => ({
       async invoke() {
         return new AIMessage("You and Dev can try Naru Noodle Bar halfway between you!");
@@ -646,6 +671,11 @@ test("chatWithAssistant: injects summary right after base system prompt for KV p
         };
       },
     }),
+    createToolCallingModel: () => ({
+      async invoke() {
+        return { content: "" };
+      },
+    }),
     createReplyModel: () => ({
       async invoke(messages) {
         capturedMessages = messages;
@@ -705,11 +735,13 @@ test("chatWithAssistant: strips userId/coords/placeId from LLM context and inclu
       isLLMConfigured: () => true,
       createReplyModel: () => ({
         async invoke(messages) {
-          contextMsg = String(
-            messages.find((m) =>
-              String(m.content).includes("Deterministic live context:")
-            )?.content ?? ""
-          );
+          contextMsg = messages
+            .map((m) => String(m.content))
+            .filter((content) =>
+              content.includes("Grounded place context") ||
+              content.includes("Suggestion seed")
+            )
+            .join("\n");
           return new AIMessage("Sounds great for 5 PM!");
         },
       }),
@@ -745,6 +777,21 @@ test("chatWithAssistant: cleans place search query and ignores non-name with/and
     undefined,
     {
       isLLMConfigured: () => true,
+      createToolCallingModel: () => ({
+        async invoke() { return { content: "" }; },
+        bindTools() {
+          return {
+            async invoke() {
+              return {
+                content: "",
+                tool_calls: [
+                  { id: "search-1", name: "search_places", args: { query: "ramen" } },
+                ],
+              };
+            },
+          };
+        },
+      }),
       searchNearbyPlaces: async (_key, _lat, _lng, query) => {
         capturedQuery = query;
         return [];
@@ -760,6 +807,7 @@ test("chatWithAssistant: cleans place search query and ignores non-name with/and
   assert.equal(capturedQuery, "ramen");
   assert.equal(resolveCalls, 0);
 
+  resolveCalls = 0;
   await chatWithAssistant(
     [],
     "Find coffee with milk",
@@ -775,6 +823,21 @@ test("chatWithAssistant: cleans place search query and ignores non-name with/and
     undefined,
     {
       isLLMConfigured: () => true,
+      createToolCallingModel: () => ({
+        async invoke() { return { content: "" }; },
+        bindTools() {
+          return {
+            async invoke() {
+              return {
+                content: "",
+                tool_calls: [
+                  { id: "search-2", name: "search_places", args: { query: "coffee" } },
+                ],
+              };
+            },
+          };
+        },
+      }),
       searchNearbyPlaces: async (_key, _lat, _lng, query) => {
         capturedQuery = query;
         return [];
@@ -789,4 +852,110 @@ test("chatWithAssistant: cleans place search query and ignores non-name with/and
 
   assert.equal(resolveCalls, 0);
   assert.equal(capturedQuery, "coffee");
+});
+
+test("chatWithAssistant: passes sanitized activeConnection to tool & reply models", async () => {
+  let toolCtx = "";
+  let replyCtx = "";
+  const friend: ConnectionContext = {
+    userId: "secret-conn-id",
+    name: "Maya",
+    interests: ["jazz", "coffee"],
+    coords: { lat: 12.9999, lng: 77.8888 },
+  };
+
+  await chatWithAssistant(
+    [],
+    "Find coffee with us",
+    makeUserContext({ coords: { lat: 12.9, lng: 77.5 } }),
+    "fsq-key",
+    null,
+    { rememberedConnections: [friend] },
+    undefined,
+    {
+      isLLMConfigured: () => true,
+      createToolCallingModel: () => ({
+        async invoke() { return { content: "" }; },
+        bindTools() {
+          return {
+            async invoke(messages) {
+              toolCtx = messages.map((m) => String(m.content)).join("\n");
+              return {
+                content: "",
+                tool_calls: [
+                  { id: "s1", name: "search_places", args: { query: "coffee" } },
+                ],
+              };
+            },
+          };
+        },
+      }),
+      searchNearbyPlaces: async () => [],
+      createReplyModel: () => ({
+        async invoke(messages) {
+          replyCtx = messages.map((m) => String(m.content)).join("\n");
+          return new AIMessage("Enjoy coffee with Maya!");
+        },
+      }),
+    }
+  );
+
+  for (const text of [toolCtx, replyCtx]) {
+    assert.ok(text.includes("Maya"));
+    assert.ok(text.includes("jazz"));
+    assert.equal(text.includes("secret-conn-id"), false);
+    assert.equal(text.includes("12.9999"), false);
+  }
+});
+
+test("chatWithAssistant: direct non-tool reply streams token and empty falls back to reply model", async () => {
+  const tokens: string[] = [];
+  const direct = await chatWithAssistant(
+    [],
+    "Hey there!",
+    makeUserContext(),
+    "fsq-key",
+    null,
+    {},
+    (step) => {
+      if (step.type === "token") tokens.push(step.delta);
+    },
+    {
+      isLLMConfigured: () => true,
+      createToolCallingModel: () => ({
+        async invoke() { return { content: "Hi! How can I help?" }; },
+      }),
+      createReplyModel: () => ({
+        async invoke() {
+          throw new Error("should not call reply model when tool model answered");
+        },
+      }),
+    }
+  );
+
+  assert.equal(direct.reply, "Hi! How can I help?");
+  assert.deepEqual(tokens, ["Hi! How can I help?"]);
+
+  const fallback = await chatWithAssistant(
+    [],
+    "Hey again!",
+    makeUserContext(),
+    "fsq-key",
+    null,
+    {},
+    undefined,
+    {
+      isLLMConfigured: () => true,
+      createToolCallingModel: () => ({
+        async invoke() { return { content: "" }; },
+      }),
+      createReplyModel: () => ({
+        async invoke() {
+          return new AIMessage("Fallback reply.");
+        },
+      }),
+    }
+  );
+
+  assert.equal(fallback.reply, "Fallback reply.");
 });

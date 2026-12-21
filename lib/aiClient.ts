@@ -143,7 +143,11 @@ export async function suggestInterests(bio: string, languageCode?: string | null
     }
 
     return [];
-  } catch {
+  } catch (err) {
+    console.warn(
+      "[suggestInterests] Inference failed:",
+      err instanceof Error ? err.message : err
+    );
     return [];
   }
 }
@@ -315,13 +319,18 @@ function buildAssistantSystemPrompt(ctx: AssistantUserContext): string {
 
   lines.push(
     ``,
-    `Live-context rules — read carefully:`,
-    `- Use only place, event, people, and connection data supplied in the deterministic live context.`,
-    `- Never invent place names, addresses, venues, events, or people.`,
-    `- If the user is just chatting or asking general advice, reply directly without inventing live-data details.`,
+    `Tool usage rules — read carefully:`,
+    `- Call search_places when the user asks about a category of places to visit, eat, drink, or hang out.`,
+    `- Call search_events when the user asks about events, concerts, festivals, meetups, or things happening at a date/time.`,
+    `- Call get_place_details when the user asks for more information about a specific place that was already returned by search_places.`,
+    `- Call find_nearby_people when the user asks who is nearby or wants to discover people around them.`,
+    `- When a tool is available, call it for live place/event/people questions instead of answering from memory, and never invent place names, addresses, venues, events, or people.`,
+    `- Tool arguments MUST exactly match the declared schema. Do NOT add extra fields like latitude, longitude, or location — the server already knows the user's (or midpoint) coordinates.`,
+    `- search_places.query should be a short phrase (1-3 words) like 'coffee shop', 'rooftop bar', 'park', 'gym'. Do not include location words or people's names.`,
+    `- If the user is just chatting or asking general advice, reply directly without calling any tool.`,
     ``,
-    `When live context is present, write a warm, conversational reply that uses the supplied names and details.`,
-    `If no results were found, acknowledge it gracefully (e.g., "I couldn't find any nearby right now") and offer one or two general suggestions based on the user's interests.`,
+    `After receiving tool results or grounded context, write a warm, conversational reply that weaves in the specific names returned.`,
+    `If no results were found, acknowledge it gracefully (e.g., "I couldn't find any nearby right now") and offer one or two general suggestions based on the user's interests. Do not retry or invent another search.`,
     ``,
     languageInstruction(ctx.language),
     `Keep replies concise (2-4 sentences). Never fabricate place names, addresses, ratings, or events.`,
@@ -853,7 +862,7 @@ async function legacyChatWithAssistant(
   const checkConfigured = deps.isLLMConfigured ?? isLLMConfigured;
   if (!checkConfigured()) {
     throw new Error(
-      "Inference provider not configured. Set GEMINI_API_KEY (or LLM_API_KEY) and LLM_BASE_URL."
+      "Inference provider not configured. Set LLM_API_KEY, LLM_BASE_URL, and LLM_MODEL."
     );
   }
   const makeRoutingModel = deps.createRoutingModel ?? createRoutingModel;
@@ -1201,9 +1210,10 @@ async function legacyChatWithAssistant(
   return { reply, cards, rememberedConnections: remembered };
 }
 
-// Deterministic single-call flow: resolve accepted connections, fetch grounded
-// place/event/people context without tool-calling round-trips, sanitize live
-// context to exclude internal IDs and coordinates, then generate one reply.
+// Two-stage assistant flow: pass 1 invokes the tool-calling model (LLM_TOOL_MODEL)
+// with all tools bound and runs any returned tool calls in parallel; pass 2 invokes
+// the reply model (LLM_MODEL) to produce a grounded, streamed conversational reply.
+// Internal IDs and raw coordinates are stripped from connection/place/seed context.
 
 const NON_NAME_WORDS = new Set([
   "a", "an", "the", "my", "our", "your", "their", "his", "her", "me", "us", "you", "i",
@@ -1220,9 +1230,6 @@ const NON_NAME_WORDS = new Set([
   "concerts", "concert", "festivals", "festival", "show", "shows", "kids", "family",
   "pets", "dogs", "dog",
 ]);
-
-const PLACE_KEYWORD_RE =
-  /\b(ramen|pizza|sushi|burger|burgers|tacos?|bakery|bakeries|dessert|ice cream|brunch|breakfast|lunch|dinner|rooftop bar|coffee shop|coffeeshop|coffee|cafe|cafes|restaurant|restaurants|bar|bars|pub|pubs|food|gym|fitness|park|parks|museum|museums|gallery|shopping|shop|mall|bookstore)\b/i;
 
 function extractMentionedConnectionName(userMessage: string): string | null {
   const re = /\b(?:with|and)\s+([A-Za-z][A-Za-z'’-]*)(?:\s+([A-Za-z][A-Za-z'’-]*))?/giu;
@@ -1248,38 +1255,6 @@ function extractMentionedConnectionName(userMessage: string): string | null {
   return null;
 }
 
-function extractPlaceSearchQuery(userMessage: string): string {
-  const cleaned = userMessage
-    .replace(/[?!.]+$/g, "")
-    .replace(/\b(?:with|and)\s+[A-Za-z][A-Za-z'’-]*(?:\s+[A-Z][A-Za-z'’-]*)?(?=\s|$)/gi, " ")
-    .replace(/\b(?:tonight|today|tomorrow|this\s+(?:evening|morning|afternoon|weekend)|right\s+now|near\s+me|nearby|around\s+here|halfway\s+between\s+us)\b/gi, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-
-  const keywordMatch = cleaned.match(PLACE_KEYWORD_RE);
-  if (keywordMatch?.[1]) {
-    return keywordMatch[1].toLowerCase();
-  }
-
-  const verbMatch = cleaned.match(
-    /(?:find|search|recommend|good|best|grab|try|get)\s+(?:a\s+|an\s+|some\s+)?(.{1,40})/i
-  );
-  const candidate = verbMatch?.[1]?.trim();
-  return candidate && candidate.length >= 2 ? candidate : "popular places";
-}
-
-function extractEventQueryAndLocation(userMessage: string): {
-  query: string;
-  location: string | null;
-} {
-  const inMatch = userMessage.match(
-    /\bin\s+([A-Za-z][A-Za-z\s'-]{1,40}?)(?:\s+(?:tonight|today|tomorrow|this\s+(?:week|weekend|month|evening|afternoon|morning)|next\s+(?:week|weekend|month))|[?.!,]|$)/i
-  );
-  const location = inMatch?.[1]?.trim() || null;
-  const query = userMessage.trim().slice(0, 120);
-  return { query, location };
-}
-
 function sanitizePlaceForLLM(place: Place) {
   return {
     name: place.name,
@@ -1288,28 +1263,6 @@ function sanitizePlaceForLLM(place: Place) {
     types: place.types,
     ...(place.website ? { website: place.website } : {}),
   };
-}
-
-function sanitizeCardForLLM(card: AssistantCard) {
-  if (card.type === "places") {
-    return { type: card.type, data: card.data.map(sanitizePlaceForLLM) };
-  }
-  if (card.type === "place_detail") {
-    return { type: card.type, data: sanitizePlaceForLLM(card.data) };
-  }
-  if (card.type === "connections") {
-    return {
-      type: card.type,
-      data: card.data.map((c) => ({ name: c.name, interests: c.interests })),
-    };
-  }
-  if (card.type === "people") {
-    return {
-      type: card.type,
-      data: card.data.map((p) => ({ name: p.name, interests: p.interests })),
-    };
-  }
-  return { type: card.type, data: card.data };
 }
 
 export async function chatWithAssistant(
@@ -1329,11 +1282,12 @@ export async function chatWithAssistant(
   const checkConfigured = deps.isLLMConfigured ?? isLLMConfigured;
   if (!checkConfigured()) {
     throw new Error(
-      "Inference provider not configured. Set GEMINI_API_KEY (or LLM_API_KEY) and LLM_BASE_URL."
+      "Inference provider not configured. Set LLM_API_KEY, LLM_BASE_URL, and LLM_MODEL."
     );
   }
 
   const makeReplyModel = deps.createReplyModel ?? createReplyModel;
+  const makeToolCallingModel = deps.createToolCallingModel ?? createToolCallingModel;
   const searchPlacesFn = deps.searchNearbyPlaces ?? searchNearbyPlaces;
   const getPlaceDetailsFn = deps.getPlaceDetails ?? getPlaceDetails;
   const scrapeEventsFn = deps.scrapeGoogleEvents ?? scrapeGoogleEvents;
@@ -1348,12 +1302,40 @@ export async function chatWithAssistant(
   const cards: AssistantCard[] = [];
   if (tappedPlace) cards.push({ type: "place_detail", data: tappedPlace });
 
-  const lower = userMessage.toLowerCase();
-  let activeConnection = remembered.at(-1) ?? null;
+  const streamToken = onStep === NOOP_STEP ? undefined : (delta: string) =>
+    onStep({ type: "token", delta });
 
-  // Resolve a newly mentioned accepted connection deterministically. This
-  // preserves ambiguity handling and connection switching without an extra
-  // routing-model call.
+  const suggestionSeed = connectionOptions.suggestionSeed;
+  const sanitizedSeed =
+    suggestionSeed && (suggestionSeed.title || suggestionSeed.place || suggestionSeed.time)
+      ? {
+          ...(suggestionSeed.title ? { title: suggestionSeed.title } : {}),
+          ...(suggestionSeed.place ? { place: suggestionSeed.place } : {}),
+          ...(suggestionSeed.time ? { time: suggestionSeed.time } : {}),
+        }
+      : null;
+
+  if (tappedPlace) {
+    const messages: BaseMessage[] = [
+      new SystemMessage(buildAssistantSystemPrompt(userContext)),
+      ...(connectionOptions.summary?.trim()
+        ? [new SystemMessage(`Summary of earlier conversation:\n${connectionOptions.summary.trim()}`)]
+        : []),
+      ...toHistoryMessages(history),
+      new SystemMessage(
+        `The user tapped a place card. Grounded place context:\n${JSON.stringify(sanitizePlaceForLLM(tappedPlace))}`
+      ),
+      ...(sanitizedSeed
+        ? [new SystemMessage(`Suggestion seed:\n${JSON.stringify(sanitizedSeed)}`)]
+        : []),
+      new HumanMessage(userMessage),
+    ];
+    const reply = await completeReply(makeReplyModel(), messages, streamToken);
+    for (const card of cards) onStep({ type: "card", card });
+    return { reply, cards, rememberedConnections: remembered };
+  }
+
+  let activeConnection = remembered.at(-1) ?? null;
   if (connectionOptions.resolveConnections) {
     const name = extractMentionedConnectionName(userMessage);
     const alreadyActive =
@@ -1374,12 +1356,10 @@ export async function chatWithAssistant(
         cards.push(chooserCard);
         const messages: BaseMessage[] = [
           new SystemMessage(
-            `Several accepted connections match "${name}". Briefly ask the user which one they mean; do not run place searches or assume a person.`
+            `Several accepted connections match "${name}". Briefly ask the user which one they mean; do not assume or call tools.`
           ),
           new HumanMessage(userMessage),
         ];
-        const streamToken = onStep === NOOP_STEP ? undefined : (delta: string) =>
-          onStep({ type: "token", delta });
         const reply = await completeReply(makeReplyModel(), messages, streamToken);
         for (const card of cards) onStep({ type: "card", card });
         return { reply, cards, rememberedConnections: remembered };
@@ -1397,83 +1377,100 @@ export async function chatWithAssistant(
   }
 
   const center = midpoint(userContext.coords, activeConnection?.coords ?? null);
-  const placeIntent =
-    /\b(?:place|places|restaurant|restaurants|cafe|cafes|coffee|bar|bars|food|dinner|lunch|gym|park|shop|shopping|ramen|pizza|sushi)\b/i.test(lower);
-  const eventIntent =
-    /\b(?:events?|concert|concerts|festival|festivals|happening)\b/i.test(lower);
-  const peopleIntent = /(nearby people|people nearby|who.*near|find.*people)/i.test(lower);
-
-  const suggestionSeed = connectionOptions.suggestionSeed;
-  if (!tappedPlace && suggestionSeed?.place && center) {
-    const wanted = suggestionSeed.place.trim();
-    onStep({ type: "agent", agent: "researcher", message: `Resolving exact place "${wanted}"` });
-    const matches = await searchPlacesFn(
-      foursquareApiKey,
-      center.lat,
-      center.lng,
-      wanted,
-      5000
-    );
-    const exact =
-      matches.find((place) => place.name.trim().toLowerCase() === wanted.toLowerCase()) ??
-      matches[0] ??
-      null;
-    if (exact) {
-      const enriched = await getPlaceDetailsFn(foursquareApiKey, exact.placeId);
-      cards.push({ type: "place_detail", data: enriched ?? exact });
-      onStep({ type: "agent", agent: "critic", message: `Grounded in exact place: ${exact.name}` });
-    }
-  } else if (!tappedPlace && placeIntent && center) {
-    const query = extractPlaceSearchQuery(userMessage);
-    const places = await searchPlacesFn(
-      foursquareApiKey,
-      center.lat,
-      center.lng,
-      query,
-      5000
-    );
-    if (places.length) cards.push({ type: "places", data: places });
-  }
-  if (!tappedPlace && eventIntent) {
-    const { query, location } = extractEventQueryAndLocation(userMessage);
-    const events = await scrapeEventsFn(query, location);
-    if (events.length) cards.push({ type: "events", data: events });
-  }
-  if (peopleIntent && connectionOptions.findNearbyPeople) {
-    const people = await connectionOptions.findNearbyPeople();
-    if (people.length) cards.push({ type: "people", data: people });
-  }
-
-  const systemPrompt = buildAssistantSystemPrompt(userContext);
-  const messages: BaseMessage[] = [new SystemMessage(systemPrompt)];
-  const summary = connectionOptions.summary?.trim();
-  if (summary) messages.push(new SystemMessage(`Summary of earlier conversation:\n${summary}`));
-  messages.push(...toHistoryMessages(history));
   const sanitizedConnection = activeConnection
     ? { name: activeConnection.name, interests: activeConnection.interests }
     : null;
-  const sanitizedSeed =
-    suggestionSeed && (suggestionSeed.title || suggestionSeed.place || suggestionSeed.time)
-      ? {
-          ...(suggestionSeed.title ? { title: suggestionSeed.title } : {}),
-          ...(suggestionSeed.place ? { place: suggestionSeed.place } : {}),
-          ...(suggestionSeed.time ? { time: suggestionSeed.time } : {}),
-        }
-      : null;
-  messages.push(new SystemMessage(
-    `Deterministic live context:\n${JSON.stringify({
-      tappedPlace: tappedPlace ? sanitizePlaceForLLM(tappedPlace) : null,
-      activeConnection: sanitizedConnection,
-      ...(sanitizedSeed ? { suggestionSeed: sanitizedSeed } : {}),
-      cards: cards.map(sanitizeCardForLLM),
-    })}`
-  ));
-  messages.push(new HumanMessage(userMessage));
+  const toolContext: AssistantUserContext = {
+    ...userContext,
+    coords: center,
+  };
+  const toolsByName = createAssistantTools(
+    toolContext,
+    foursquareApiKey,
+    connectionOptions.findNearbyPeople,
+    {
+      searchNearbyPlaces: searchPlacesFn,
+      getPlaceDetails: getPlaceDetailsFn,
+      scrapeGoogleEvents: scrapeEventsFn,
+    }
+  );
+  const allTools = Object.values(toolsByName);
+  const toolMessages: BaseMessage[] = [
+    new SystemMessage(buildAssistantSystemPrompt(userContext)),
+    ...(connectionOptions.summary?.trim()
+      ? [new SystemMessage(`Summary of earlier conversation:\n${connectionOptions.summary.trim()}`)]
+      : []),
+    ...toHistoryMessages(history),
+    ...(sanitizedConnection
+      ? [new SystemMessage(`Active connection context:\n${JSON.stringify(sanitizedConnection)}`)]
+      : []),
+    ...(sanitizedSeed
+      ? [new SystemMessage(`Suggestion seed:\n${JSON.stringify(sanitizedSeed)}`)]
+      : []),
+    new HumanMessage(userMessage),
+  ];
 
+  const toolCaller = makeToolCallingModel();
+  const invokableWithTools = toolCaller.bindTools
+    ? toolCaller.bindTools(allTools, { tool_choice: "auto" })
+    : toolCaller;
+
+  let pass1Msg: AssistantModelMessage;
+  try {
+    pass1Msg = await invokableWithTools.invoke(toolMessages);
+  } catch (err) {
+    console.warn(
+      "[chatWithAssistant] Tool-calling pass failed, falling back to reply model:",
+      err instanceof Error ? err.message : err
+    );
+    const reply = await completeReply(makeReplyModel(), toolMessages, streamToken);
+    return { reply, cards: [], rememberedConnections: remembered };
+  }
+
+  const modelToolCalls = pass1Msg.tool_calls ?? [];
+  if (modelToolCalls.length === 0) {
+    const directReply = extractMessageText(pass1Msg.content).trim();
+    if (!directReply) {
+      const reply = await completeReply(makeReplyModel(), toolMessages, streamToken);
+      return { reply, cards: [], rememberedConnections: remembered };
+    }
+    if (streamToken) {
+      streamToken(directReply);
+    }
+    return {
+      reply: directReply,
+      cards: [],
+      rememberedConnections: remembered,
+    };
+  }
+
+  const fanOut = await Promise.all(
+    modelToolCalls.map((toolCall) => runToolCall(toolCall, toolsByName))
+  );
+  const toolCards = fanOut
+    .map((result) => result.card)
+    .filter((card): card is AssistantCard => card !== null);
+  cards.push(...toolCards);
+
+  const pass1AiMessage =
+    pass1Msg instanceof BaseMessage
+      ? pass1Msg
+      : new AIMessage({
+          content: extractMessageText(pass1Msg.content),
+          tool_calls: modelToolCalls.map((toolCall) => ({
+            id: toolCall.id ?? "",
+            name: toolCall.name,
+            args: toolCall.args,
+            type: "tool_call" as const,
+          })),
+        });
+  const pass2Messages: BaseMessage[] = [
+    ...toolMessages,
+    pass1AiMessage,
+    ...fanOut.map((result) => result.toolMessage),
+  ];
+  const reply = await completeReply(makeReplyModel(), pass2Messages, streamToken);
   for (const card of cards) onStep({ type: "card", card });
-  const streamToken = onStep === NOOP_STEP ? undefined : (delta: string) =>
-    onStep({ type: "token", delta });
-  const reply = await completeReply(makeReplyModel(), messages, streamToken);
   return { reply, cards, rememberedConnections: remembered };
 }
 
@@ -1489,7 +1486,7 @@ export async function compactAssistantHistory(
   const checkConfigured = deps.isLLMConfigured ?? isLLMConfigured;
   if (!checkConfigured()) {
     throw new Error(
-      "Inference provider not configured. Set GEMINI_API_KEY (or LLM_API_KEY) and LLM_BASE_URL."
+      "Inference provider not configured. Set LLM_API_KEY, LLM_BASE_URL, and LLM_MODEL."
     );
   }
 
@@ -1530,4 +1527,4 @@ export async function compactAssistantHistory(
   return summary;
 }
 
-export { isLLMConfigured, isLLMConfigured as isAzureConfigured };
+export { isLLMConfigured };

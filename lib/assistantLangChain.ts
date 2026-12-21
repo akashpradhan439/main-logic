@@ -4,6 +4,7 @@ import {
     defaultInferenceManager,
     getLLMModel,
     getRoutingModel,
+    getToolModel,
 } from "./inferenceManager.js";
 
 // Match the existing penalty constants from lib / aiClient.ts
@@ -34,8 +35,7 @@ export type AssistantChatModelOptions = {
 /**
  * Builds a ChatOpenAI instance configured for
  the active OpenAI-compatible
- * inference provider (Gemini, OpenAI, Azure,
- Groq, local, etc.).
+ * active OpenAI-compatible inference provider.
  */
 export function createAssistantChatModel({
     model,
@@ -73,12 +73,12 @@ export function createRoutingModel(): ChatOpenAI {
     });
 }
 
-/** Main model for pass-1 tool calling (no repetition penalties). */
+/** Main model for pass-1 tool calling (deterministic, no repetition penalties). */
 export function createToolCallingModel():
     ChatOpenAI {
     return createAssistantChatModel({
-        model: getLLMModel(),
-        temperature: 0.6,
+        model: getToolModel(),
+        temperature: 0,
         maxTokens: 1024,
         usePenalties: false,
     });

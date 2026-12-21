@@ -68,14 +68,14 @@ Copy `.env.example` to `.env` and configure the required services. Key AI and si
 
 | Variable | Description |
 |---|---|
-| `LLM_BASE_URL` | OpenAI-compatible base URL (Azure AI Foundry, Gemini OpenAI endpoint, OpenAI, Groq, local, etc.). |
+| `LLM_BASE_URL` | OpenAI-compatible provider base URL (OpenAI, Groq, Gemini-compatible endpoint, local, etc.). |
 | `LLM_API_KEY` | API key for the configured LLM provider. |
 | `LLM_MODEL` | Model / deployment name used for inference completions. |
-| `LLM_ROUTING_MODEL` | Optional lighter model identifier (defaults to `LLM_MODEL`). |
+| `LLM_TOOL_MODEL` | Optional tool-calling model identifier (defaults to `LLM_MODEL`). |
 | `FOURSQUARE_API_KEY` | Foursquare Places API key for venue search and place details. |
 | `SCRAPER_SERVICE_URL` | URL for the events scraper sidecar (e.g., `http://localhost:8080` locally or `http://scraper:8080` in Docker Compose). |
 
-`InferenceManager` (`lib/inferenceManager.ts`) automatically adds Azure's `api-key` header when targeting Azure endpoints, with a `25s` timeout and `maxRetries: 0`.
+`InferenceManager` (`lib/inferenceManager.ts`) uses the configured provider's OpenAI-compatible base URL and API key, with a `25s` timeout and `maxRetries: 0`.
 
 ---
 
@@ -110,7 +110,7 @@ docker compose -f docker-compose.prod.yml up -d --build
 ├── lib/
 │   ├── aiClient.ts           ← Assistant prompt sanitization, deterministic routing & single-call reply
 │   ├── assistantLangChain.ts ← LangChain ChatOpenAI factory aligned with InferenceManager
-│   ├── inferenceManager.ts   ← OpenAI-compatible LLM client (streaming, JSON mode, Azure headers)
+│   ├── inferenceManager.ts   ← OpenAI-compatible LLM client (streaming, JSON mode)
 │   ├── connectionContext.ts  ← Accepted-connection resolution + midpoint() helper
 │   ├── foursquareClient.ts   ← Foursquare Places API client
 │   ├── eventsScraper.ts      ← Scraper sidecar client, cache handling & single-call HTML extraction

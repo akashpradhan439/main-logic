@@ -151,16 +151,16 @@ Example for Hindi search_events:
 }
 
 async function main() {
-  if (!config.azureOpenAIEndpoint || !config.azureOpenAIKey) {
-    console.error("AZURE_OPENAI_ENDPOINT and AZURE_OPENAI_API_KEY must be set in .env");
+  if (!config.llmBaseUrl || !config.llmApiKey) {
+    console.error("LLM_BASE_URL and LLM_API_KEY must be set in .env");
     process.exit(1);
   }
 
   const client = new OpenAI({
-    apiKey: config.azureOpenAIKey,
-    baseURL: config.azureOpenAIEndpoint,
+    apiKey: config.llmApiKey,
+    baseURL: config.llmBaseUrl,
   });
-  const deployment = config.azureOpenAIDeployment;
+  const deployment = config.llmModel;
 
   const existingPath = path.resolve("C:\\Users\\akash\\assistant-classify.jsonl");
   const outputPath = path.resolve("training/assistant-classify.jsonl");
