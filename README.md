@@ -1,200 +1,103 @@
-# Zuddle — A Privacy-First Proximity Network, Planned by an Agent Swarm
+# Zuddle
 
-Zuddle is a production-grade Fastify/TypeScript backend for a location-based, end-to-end encrypted social platform. Its centerpiece is a **4-agent AI swarm** — Planner → Researcher → Executor → Critic — that plans safe, specific, real-world meetups. Every suggestion is grounded in real connection and venue data, adversarially validated for safety and specificity, supervised by an optional human, and fully traceable.
+Zuddle is a privacy-first proximity network built with Fastify and TypeScript. It provides location-based, end-to-end encrypted social features alongside AI-powered meetup planning and a conversational assistant.
 
-Single-model AI hands you a confident answer you can't verify, can't audit, and can't trust. Zuddle's swarm refuses to surface a suggestion until four specialized agents agree it's grounded and safe.
+Every AI-backed feature follows a **single-call, deterministic-context architecture**: the server queries authenticated application data, resolves venues/events/connections deterministically, strips internal IDs and precise coordinates before prompting, executes a single inference call against any OpenAI-compatible LLM endpoint, and validates the response against the supplied grounded data.
 
 ---
 
-## Architecture Diagram
-
-> Rendered natively by GitHub (Mermaid).
-
-```mermaid
-flowchart TD
-    U([User Request]) -->|"POST /swarm/meetup or /swarm/connections"| P
-
-    subgraph SWARM["🤖 Agent Swarm — lib/agentSwarm.ts"]
-        P["🟦 Planner (Orchestrator)<br/>• Decomposes request<br/>• Creates TaskPlan"]
-        R["🟨 Researcher<br/>• Connection graph + proximity<br/>• Venues at user↔connection MIDPOINT<br/>• Uber H3 spatial index"]
-        E["🟩 Executor<br/>• Azure AI Foundry (Llama-3.3-70B)<br/>• 2–4 suggestions, grounded in ResearchData"]
-        C["🟥 Critic (Validator)<br/>• Specificity + grounding check<br/>• Azure AI Content Safety<br/>• Adversarial review"]
-        H([👤 Human Approval])
-
-        P -->|TaskPlan| R
-        R -->|ResearchData| E
-        E -->|SuggestionOutput| C
-        C -->|"REJECTED + issues[]"| E
-        C -->|"after 3 attempts"| H
-        H -->|"approve / reject + feedback"| E
-    end
-
-    C -->|APPROVED| F([✅ Final Result + Full Trace])
-
-    subgraph INFRA["Infrastructure"]
-        DB[(PostgreSQL)]
-        REDIS[(Redis Blackboard<br/>Upstash · rediss://)]
-        MQ[RabbitMQ Event Bus]
-    end
-
-    R --> DB
-    R --> FSQ[Foursquare Places API]
-    SWARM <-->|SwarmState| REDIS
-```
-
-### System Architecture
+## AI Architecture
 
 ```mermaid
 flowchart LR
-    iOS["📱 iOS Client"] --> NGINX[Nginx :80]
-    NGINX --> API
+    iOS["iOS Client"] --> NGINX["Nginx :80/:443"]
+    NGINX --> API["Fastify 5 API"]
 
-    subgraph API["API Server — Fastify 5"]
-        R_SWARM["/swarm/*"]
-        R_AST["/assistant/chat"]
-        R_AI["/ai/*"]
-        R_MSG["/messaging/* (SSE)"]
+    subgraph AI["Deterministic Context + Single LLM Call"]
+        AST["/assistant/chat & /assistant/compact"]
+        SPOTS["/ai/meetup/spots"]
+        SUGG["/ai/meetup/suggestions"]
+        CONN["/ai/connections/suggestions & /ai/interests/suggestions"]
     end
 
-    subgraph WORKERS["Workers"]
-        WL["location overlap"]
-        WP["push notifications"]
-        WM["offline messaging"]
-    end
+    API --> AI
+    AI --> DB[(PostgreSQL)]
+    AI --> REDIS[(Redis Cache)]
+    AI --> FSQ["Foursquare Places API"]
+    AI --> SCRAPER["Scraper Sidecar (scraper-service/)"]
+    AI --> LLM["OpenAI-compatible LLM<br/>(LLM_BASE_URL / LLM_MODEL)"]
 
-    API --> DB[(PostgreSQL)]
-    API --> REDIS[(Redis)]
-    API -->|publish| MQ[RabbitMQ app.events]
-    MQ --> WL & WP & WM
-    R_SWARM & R_AST & R_AI --> AZURE["Azure AI Foundry<br/>Llama-3.3-70B-Instruct"]
+    API -->|publish| MQ["RabbitMQ (app.events)"]
+    MQ --> WL["worker-location"] & WP["worker-notifications"] & WM["worker-messaging"]
 ```
 
----
+### Design Principles
 
-## Agent Constitution (Rules of Engagement)
+- **Single inference call per request** — no multi-agent swarm loop, no n8n orchestration layer, and no multi-pass tool-calling round-trips.
+- **Deterministic grounding** — venue searches (Foursquare around user or user↔connection midpoint via Uber H3), accepted-connection resolution/scoring, and event scraping run in application code before the LLM is called.
+- **Output validation** — `/ai/meetup/spots` rejects venues not present in the supplied Foursquare results and computes canonical `address`, `mapsUrl`, and haversine `distanceMeters`; `/ai/meetup/suggestions` drops any `connectionId` not in the supplied accepted connections and normalizes `connectionName` to the real `firstName`.
+- **Privacy / data minimization** — only coarse context and first names reach the model. `userId`, `placeId`, `last_name`, and raw coordinates are stripped from LLM payloads; only mutually accepted connections are resolvable.
+- **Graceful degradation** — meetup endpoints return `503 suggestions_unavailable` when inference fails or returns ungrounded output; the events scraper fails soft to `[]`.
 
-The full constitution — each agent's Role, Goal, Tooling, and Handoff rules — lives in **[`agents.md`](agents.md)**. Summary of the rules every run must obey:
+### AI Endpoints
 
-1. **No fabrication** — the Executor may only reference `connectionId`s and venue names present in `ResearchData`; the Critic rejects anything else.
-2. **Specificity** — every meetup suggestion must name a specific person *and* a specific venue at a specific time. Generic suggestions are rejected.
-3. **Privacy / data-minimization** — only first names, interests, and coarse midpoint location reach the model. No last names, contact info, or precise GPS. Only **mutually-accepted** connections are resolvable.
-4. **Safety first** — the Critic rejects unsafe/inappropriate content; Azure AI Content Safety is integrated as an additional gate.
-5. **Adversarial loop** — on rejection, the Critic returns specific `issues[]`; the Executor must address them. Max 3 attempts.
-6. **Human-in-the-loop** — after 3 rejections the swarm pauses (`phase = "awaiting_human"`) for approval via `POST /swarm/:runId/approve`.
-7. **Full traceability** — every step appends an `AgentTrace` (agent, timing, input/output summary, status); retrievable via `GET /swarm/trace/:runId`.
-8. **Fail gracefully** — Planner falls back to a default plan; Critic fails open; errors surface as `phase = "error"` rather than crashing.
-
-| Agent | Color | Responsibility |
-|---|---|---|
-| **Planner** | 🟦 Cyan | Orchestrator — decomposes the request into a TaskPlan |
-| **Researcher** | 🟨 Yellow | Fetches connections, proximity signals, and **midpoint-grounded** venues |
-| **Executor** | 🟩 Green | Generates suggestions grounded strictly in ResearchData (Azure/Llama) |
-| **Critic** | 🟥 Red | Adversarial validator + Content Safety — rejects weak/unsafe output, loops back up to 3× |
-
----
-
-## AI Tools Disclosed
-
-Every Microsoft / external AI service used:
-
-| Service | Where it's used |
+| Endpoint | Purpose |
 |---|---|
-| **Azure AI Foundry** — Llama-3.3-70B-Instruct (serverless, OpenAI-compatible) | The reasoning engine for **all four swarm agents** and the conversational assistant (`lib/azureClient.ts`, `lib/aiClient.ts`). |
-| Managed Redis (Upstash, `rediss://`) | The swarm "blackboard" — shared `SwarmState` persistence (`lib/redis.ts`). Any managed Redis works. |
-| **Azure AI Content Safety** | Integrated into the Critic agent as a configurable safety gate. |
-| Foursquare Places API | Real venue data for the Researcher (`lib/foursquareClient.ts`). |
-| Uber H3 | Privacy-preserving spatial indexing (coarse hex cells, never raw GPS). |
-| n8n (automation layer) | Orchestrates the events-scraper and meetup workflows (`n8n-workflows/`). |
+| `POST /assistant/chat` | Stateless conversational assistant with deterministic connection, place, event, and nearby-people context (supports SSE streaming). |
+| `POST /assistant/compact` | Summarizes older conversation turns so clients can trim local history windows. |
+| `GET /ai/meetup/spots` | Fetches nearby Foursquare candidates by `type`, selects 3–5 grounded spots in one LLM call, computes `distanceMeters` and `mapsUrl`, and caches in Redis (30 min). |
+| `GET /ai/meetup/spots/context` | Returns deterministic user location/profile/time context for meetup spots. |
+| `GET /ai/meetup/suggestions` | Scores accepted connections (`sharedInterests`, rich profile, proximity), generates personalized meetup suggestions in one LLM call using the user's language preference, validates `connectionId`s, and caches in Redis (30 min). |
+| `GET /ai/meetup/suggestions/context` | Returns deterministic scored-connection and time/language context. |
+| `GET /ai/connections/suggestions` | Generates connection suggestions from application data. |
+| `POST /ai/interests/suggestions` | Generates interest suggestions from user input/profile. |
 
-> **Orchestration note:** the swarm is a **custom TypeScript agent loop** (`lib/agentSwarm.ts`) inspired by Semantic Kernel handoff patterns — not a third-party framework dependency.
+### Events Scraper Sidecar (`scraper-service/`)
 
----
+Google Events fetching runs in a small Playwright + FastAPI sidecar backed by a persistent SQLite cache (`/data/events_cache.db`):
 
-## Swarm API
-
-| Method | Endpoint | Description |
-|---|---|---|
-| `POST` | `/swarm/meetup` | Run the full 4-agent meetup planning swarm |
-| `POST` | `/swarm/connections` | Run the 4-agent connection suggestion swarm |
-| `GET` | `/swarm/trace/:runId` | Inspect the full agent thought process (reads from Redis) |
-| `POST` | `/swarm/:runId/approve` | Human-in-the-loop: approve or reject with feedback |
-| `GET` | `/swarm/status` | LLM provider health check |
-
-All swarm endpoints require `Authorization: Bearer <JWT>`.
-
-**Validated response** (live run, Azure AI Foundry / Llama-3.3-70B):
-```json
-{
-  "success": true,
-  "runId": "53f68714-6961-428d-8cc6-dda876fc81bd",
-  "phase": "complete",
-  "llmProvider": "azure",
-  "supervisor": { "approved": true, "attempts": 1, "lastFeedback": "All suggestions meet the required criteria" },
-  "result": {
-    "taskType": "meetup",
-    "meetupSuggestions": [
-      { "type": "detailed", "connectionId": "uuid", "connectionName": "Pooja", "title": "Coffee & catch-up", "place": "100 Feet Road, Chattarpur", "time": "This Saturday, 3pm", "text": "..." }
-    ]
-  },
-  "trace": [
-    { "agent": "planner",    "status": "completed", "durationMs": 6071, "outputSummary": "intent=\"plan meetup\", tasks=4" },
-    { "agent": "researcher", "status": "completed", "durationMs": 2081, "outputSummary": "5 connections, 4 venues (midpoint-grounded)" },
-    { "agent": "executor",   "status": "completed", "durationMs": 11108, "outputSummary": "3 suggestions", "attempt": 1 },
-    { "agent": "critic",     "status": "approved",  "durationMs": 3995, "outputSummary": "APPROVED", "attempt": 1 }
-  ]
-}
-```
+1. `POST /scrape` checks the SQLite cache first (`4h` TTL). On a hit, `lib/eventsScraper.ts` normalizes and returns the cached events without calling the LLM.
+2. On a miss, the sidecar renders the page with bounded retries (45s deadline inside the API's 60s timeout) and returns slimmed HTML (capped at `25,000` chars).
+3. `lib/eventsScraper.ts` extracts structured events in one inference call and writes them back best-effort via `POST /cache`.
 
 ---
 
-## Setup
+## Configuration
 
-### Prerequisites
-- **Docker** + Docker Compose (recommended path — runs the whole stack)
-- Or: **Node.js 20+** for local dev
-- A **PostgreSQL** database and a **Redis** instance (managed `rediss://` works)
-- An **Azure AI Foundry** deployment (Llama-3.3-70B-Instruct or compatible)
-- API keys: Foursquare (venues); optional APNs (push), n8n (automation)
+Copy `.env.example` to `.env` and configure the required services. Key AI and sidecar variables:
 
-### Installation
+| Variable | Description |
+|---|---|
+| `LLM_BASE_URL` | OpenAI-compatible base URL (Azure AI Foundry, Gemini OpenAI endpoint, OpenAI, Groq, local, etc.). |
+| `LLM_API_KEY` | API key for the configured LLM provider. |
+| `LLM_MODEL` | Model / deployment name used for inference completions. |
+| `LLM_ROUTING_MODEL` | Optional lighter model identifier (defaults to `LLM_MODEL`). |
+| `FOURSQUARE_API_KEY` | Foursquare Places API key for venue search and place details. |
+| `SCRAPER_SERVICE_URL` | URL for the events scraper sidecar (e.g., `http://localhost:8080` locally or `http://scraper:8080` in Docker Compose). |
+
+`InferenceManager` (`lib/inferenceManager.ts`) automatically adds Azure's `api-key` header when targeting Azure endpoints, with a `25s` timeout and `maxRetries: 0`.
+
+---
+
+## Development
+
 ```bash
-git clone <repo-url>
-cd main-logic
 npm install
-
-# Configure environment — copy the template and fill in real values
-cp .env.example .env
-#   (edit .env — never commit it)
+npm run dev
 ```
 
-### Running the Swarm
+Typecheck and run unit tests:
 
-**Option A — Full stack with Docker (recommended):**
 ```bash
-# Builds the API image and starts api + workers + rabbitmq + n8n + nginx
+npx tsc --noEmit
+npm test
+node --test --import tsx tests/assistant-langchain.test.ts tests/assistant-routes.test.ts tests/db-retry.test.ts tests/single-ai-fixes.test.ts
+```
+
+## Production
+
+```bash
 docker compose -f docker-compose.prod.yml up -d --build
-
-# Verify the swarm is live on Azure
-curl -s http://localhost/swarm/status
-# → {"success":true,"llmProvider":"azure","azureConfigured":true,"deployment":"Llama-3.3-70B-Instruct"}
-```
-
-**Option B — Local dev:**
-```bash
-docker compose up -d            # RabbitMQ only
-npm run dev                     # API with hot reload on :3000
-```
-
-**Run a swarm and watch the agents collaborate:**
-```bash
-# Mint a short-lived test token (inside the running api container)
-TOK=$(docker exec mainlogic-api node -e "const jwt=require('jsonwebtoken');process.stdout.write(jwt.sign({sub:'<USER_UUID>',phone:'+0000000000',type:'access'},process.env.JWT_SECRET,{expiresIn:'2h'}))")
-
-# Trigger the meetup swarm (via the nginx gateway on :80)
-curl -s -X POST http://localhost/swarm/meetup -H "Authorization: Bearer $TOK" | jq '{phase, llmProvider, supervisor}'
-
-# Watch the colour-coded agent conversation in real time
-docker compose -f docker-compose.prod.yml logs -f --tail=0 api | grep --line-buffered -E "PLANNER|RESEARCHER|EXECUTOR|CRITIC|SWARM"
 ```
 
 ---
@@ -202,22 +105,28 @@ docker compose -f docker-compose.prod.yml logs -f --tail=0 api | grep --line-buf
 ## Project Structure
 
 ```
-├── agents.md              ← Swarm Constitution (Rules of Engagement)
-├── .env.example           ← Environment template (no secrets)
+├── .env.example              ← Environment template (no secrets)
+├── config.ts                 ← Environment configuration
 ├── lib/
-│   ├── agentSwarm.ts      ← 4-agent swarm (Planner, Researcher, Executor, Critic)
-│   ├── azureClient.ts     ← Azure AI Foundry client
-│   ├── aiClient.ts        ← Assistant + connection/interest AI (Azure)
-│   ├── connectionContext.ts ← Accepted-connection resolution + midpoint() helper
-│   └── ...
+│   ├── aiClient.ts           ← Assistant prompt sanitization, deterministic routing & single-call reply
+│   ├── assistantLangChain.ts ← LangChain ChatOpenAI factory aligned with InferenceManager
+│   ├── inferenceManager.ts   ← OpenAI-compatible LLM client (streaming, JSON mode, Azure headers)
+│   ├── connectionContext.ts  ← Accepted-connection resolution + midpoint() helper
+│   ├── foursquareClient.ts   ← Foursquare Places API client
+│   ├── eventsScraper.ts      ← Scraper sidecar client, cache handling & single-call HTML extraction
+│   ├── dbRetry.ts            ← Transient PostgreSQL connection retry helper
+│   └── oprf.ts               ← OPRF validation & evaluation for SVR backups
 ├── routes/
-│   ├── swarm.ts           ← /swarm/* endpoints
-│   ├── assistant.ts       ← /assistant/chat (connection-aware, tool-calling)
+│   ├── assistant.ts          ← /assistant/chat & /assistant/compact
+│   ├── meetup.ts             ← /ai/meetup/spots & /context
+│   ├── meetup-suggestions.ts ← /ai/meetup/suggestions & /context
+│   ├── ai.ts                 ← /ai/connections/suggestions & /ai/interests/suggestions
 │   └── ...
-├── shared/                ← E2EE (PQXDH + ML-KEM-768), H3, auth
-├── workers/               ← RabbitMQ consumers
-├── n8n-workflows/         ← Automation layer
-└── supabase/migrations/   ← Database schema
+├── scraper-service/          ← FastAPI + Playwright Google Events sidecar with SQLite cache
+├── shared/                   ← E2EE (PQXDH + ML-KEM-768), H3, auth
+├── workers/                  ← RabbitMQ consumers (location, notifications, messaging)
+├── tests/                    ← Node test suite
+└── supabase/migrations/      ← Database schema
 ```
 
 ---
@@ -227,15 +136,14 @@ docker compose -f docker-compose.prod.yml logs -f --tail=0 api | grep --line-buf
 | Layer | Technology |
 |---|---|
 | API | Fastify 5 + TypeScript (ES2022, strict) |
-| AI Orchestration | Custom agent swarm — `lib/agentSwarm.ts` |
-| LLM | **Azure AI Foundry — Llama-3.3-70B-Instruct** (Azure-only) |
-| State / Blackboard | Managed Redis (Upstash `rediss://`) |
-| Safety | Azure AI Content Safety (Critic gate) |
+| AI / LLM | Single-call inference via OpenAI-compatible SDK (`lib/inferenceManager.ts`) & LangChain (`lib/assistantLangChain.ts`) |
+| State / Cache | Redis (`rediss://` / local) + SQLite cache in `scraper-service/` |
 | Database | PostgreSQL |
-| Cryptography | Noble.js — X25519, Ed25519, ML-KEM-768, AES-256-GCM |
+| Cryptography | Noble.js — X25519, Ed25519, ML-KEM-768, AES-256-GCM; `@cloudflare/voprf-ts` |
 | Messaging | RabbitMQ topic exchange · Server-Sent Events |
 | Location / Venues | Uber H3 spatial indexing · Foursquare Places API |
-| Deploy | Docker Compose (api + 3 workers + rabbitmq + n8n + scraper + nginx) |
+| Events Scraper | FastAPI + Playwright Chromium sidecar (`scraper-service/`) |
+| Deploy | Docker Compose (`api` + 3 workers + `rabbitmq` + `scraper` + `nginx`) |
 
 ---
 
@@ -280,5 +188,3 @@ Prometheus `rate()`/`increase()` to account for counter resets. API exports
 status-code labels only—never raw paths, query strings, or user data. Requests
 to `/metrics` are excluded. See [`deploy/README.md`](deploy/README.md) for
 lifecycle and operational details.
-
----
