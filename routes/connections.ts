@@ -19,6 +19,7 @@ import {
 } from "../lib/connections.js";
 import { encryptPayload, serializeEncryptedToken, parseEncryptedToken, decryptPayload } from "../lib/encryption.js";
 import { redisSet, redisExists, redisDel } from "../lib/redis.js";
+import { withConnectionRetry } from "../lib/dbRetry.js";
 
 const SendRequestSchema = z.object({
   target_user_id: z.string().uuid(),
@@ -84,6 +85,9 @@ export function createConnectionsRoutes(
       redisExists,
       redisDel,
     } = deps;
+
+  const queryWithRetry = async (sql: string, params: unknown[]) =>
+    withConnectionRetry(() => pool.query(sql, params));
   // POST /connections/qr/generate - Generate QR code token for connection requests
   app.post("/connections/qr/generate", async (req, reply) => {
     const requestId = req.id;
@@ -1017,7 +1021,7 @@ export function createConnectionsRoutes(
       `;
 
       const fetchStart = process.hrtime.bigint();
-      const { rows, rowCount } = await pool.query(sql, params);
+      const { rows } = await queryWithRetry(sql, params);
       const fetchDurationMs =
         Number(process.hrtime.bigint() - fetchStart) / 1_000_000;
 
@@ -1032,21 +1036,6 @@ export function createConnectionsRoutes(
           },
           "Slow DB query detected while listing connections"
         );
-      }
-
-      if (!rowCount) {
-        log.error(
-          {
-            event: "connection_list_failure",
-            userId,
-            requestId,
-          },
-          "Failed to list connections"
-        );
-        return reply.status(500).send({
-          success: false,
-          error: req.t("common.errors.unable_to_process"),
-        });
       }
 
       type ConnectionWithUsers = ConnectionRow & {
@@ -1191,7 +1180,7 @@ export function createConnectionsRoutes(
       `;
 
       const fetchStart = process.hrtime.bigint();
-      const { rows, rowCount } = await pool.query(sql, params);
+      const { rows } = await queryWithRetry(sql, params);
       const fetchDurationMs =
         Number(process.hrtime.bigint() - fetchStart) / 1_000_000;
 
@@ -1206,21 +1195,6 @@ export function createConnectionsRoutes(
           },
           "Slow DB query detected while listing pending connections"
         );
-      }
-
-      if (!rowCount) {
-        log.error(
-          {
-            event: "connection_list_failure",
-            userId,
-            requestId,
-          },
-          "Failed to list pending connections"
-        );
-        return reply.status(500).send({
-          success: false,
-          error: req.t("common.errors.unable_to_process"),
-        });
       }
 
       type ConnectionWithUsers = ConnectionRow & {

@@ -550,7 +550,7 @@ test("grounding: suggestionSeed.place resolves exact place around midpoint", asy
   );
 });
 
-test("grounding: activeConnection midpoint is used by search_places and only selected tool is bound", async () => {
+test("grounding: activeConnection midpoint is used for deterministic place search", async () => {
   const userCtx = makeUserContext({ coords: { lat: 12.9, lng: 77.5 } });
   const friend: ConnectionContext = {
     userId: "friend-2",
@@ -561,53 +561,12 @@ test("grounding: activeConnection midpoint is used by search_places and only sel
   const expectedMid = midpoint(userCtx.coords, friend.coords)!;
   const foundPlace = makePlace({ placeId: "ramen-1", name: "Naru Noodle Bar" });
 
-  let boundToolNames: string[] = [];
   let searchLatLng: { lat: number; lng: number } | null = null;
-  let pass2SawToolMessage = false;
 
   const deps: AssistantDeps = {
     isLLMConfigured: () => true,
-    createRoutingModel: () => ({
-      async invoke() {
-        throw new Error("unused");
-      },
-      withStructuredOutput() {
-        return {
-          async invoke() {
-            return {
-              tools: ["search_places"],
-              connection: { mentioned: true, name: "Dev", userId: null },
-            };
-          },
-        };
-      },
-    }),
-    createToolCallingModel: () => ({
-      async invoke() {
-        throw new Error("should bindTools");
-      },
-      bindTools(tools) {
-        boundToolNames = tools.map((t) => t.name);
-        return {
-          async invoke() {
-            return new AIMessage({
-              content: "",
-              tool_calls: [
-                {
-                  id: "call-1",
-                  name: "search_places",
-                  args: { query: "ramen" },
-                  type: "tool_call",
-                },
-              ],
-            });
-          },
-        };
-      },
-    }),
     createReplyModel: () => ({
-      async invoke(messages) {
-        pass2SawToolMessage = messages.some((m) => m instanceof ToolMessage);
+      async invoke() {
         return new AIMessage("You and Dev can try Naru Noodle Bar halfway between you!");
       },
     }),
@@ -624,15 +583,13 @@ test("grounding: activeConnection midpoint is used by search_places and only sel
     "fsq-key",
     null,
     {
-      resolveConnections: async () => [friend],
+      rememberedConnections: [friend],
     },
     undefined,
     deps
   );
 
-  assert.deepEqual(boundToolNames, ["search_places"]);
   assert.deepEqual(searchLatLng, expectedMid);
-  assert.equal(pass2SawToolMessage, true);
   assert.equal(res.reply, "You and Dev can try Naru Noodle Bar halfway between you!");
   assert.deepEqual(res.cards, [{ type: "places", data: [foundPlace] }]);
   assert.deepEqual(res.rememberedConnections, [friend]);
@@ -717,4 +674,119 @@ test("chatWithAssistant: injects summary right after base system prompt for KV p
     )
   );
   assert.ok(capturedMessages[2] instanceof HumanMessage);
+});
+
+test("chatWithAssistant: strips userId/coords/placeId from LLM context and includes suggestionSeed", async () => {
+  let contextMsg = "";
+  const friend: ConnectionContext = {
+    userId: "secret-friend-uuid",
+    name: "Maya",
+    interests: ["coffee"],
+    coords: { lat: 12.9716, lng: 77.5946 },
+  };
+  const tapped = makePlace({ placeId: "secret-place-id", name: "Blue Tokai" });
+
+  await chatWithAssistant(
+    [],
+    "Let's confirm the plan",
+    makeUserContext({ coords: { lat: 12.9, lng: 77.5 } }),
+    "fsq-key",
+    tapped,
+    {
+      rememberedConnections: [friend],
+      suggestionSeed: {
+        title: "Coffee catch-up",
+        place: "Blue Tokai",
+        time: "5 PM",
+      },
+    },
+    undefined,
+    {
+      isLLMConfigured: () => true,
+      createReplyModel: () => ({
+        async invoke(messages) {
+          contextMsg = String(
+            messages.find((m) =>
+              String(m.content).includes("Deterministic live context:")
+            )?.content ?? ""
+          );
+          return new AIMessage("Sounds great for 5 PM!");
+        },
+      }),
+    }
+  );
+
+  assert.equal(contextMsg.includes("secret-friend-uuid"), false);
+  assert.equal(contextMsg.includes("12.9716"), false);
+  assert.equal(contextMsg.includes("secret-place-id"), false);
+  assert.ok(contextMsg.includes("Coffee catch-up"));
+  assert.ok(contextMsg.includes("5 PM"));
+});
+
+test("chatWithAssistant: cleans place search query and ignores non-name with/and phrases", async () => {
+  let capturedQuery = "";
+  let resolveCalls = 0;
+
+  await chatWithAssistant(
+    [],
+    "Find ramen with Dev tonight",
+    makeUserContext({ coords: { lat: 12.9, lng: 77.5 } }),
+    "fsq-key",
+    null,
+    {
+      rememberedConnections: [
+        { userId: "friend-dev", name: "Dev", interests: ["ramen"], coords: null },
+      ],
+      resolveConnections: async () => {
+        resolveCalls++;
+        return [];
+      },
+    },
+    undefined,
+    {
+      isLLMConfigured: () => true,
+      searchNearbyPlaces: async (_key, _lat, _lng, query) => {
+        capturedQuery = query;
+        return [];
+      },
+      createReplyModel: () => ({
+        async invoke() {
+          return new AIMessage("Here are ramen spots.");
+        },
+      }),
+    }
+  );
+
+  assert.equal(capturedQuery, "ramen");
+  assert.equal(resolveCalls, 0);
+
+  await chatWithAssistant(
+    [],
+    "Find coffee with milk",
+    makeUserContext({ coords: { lat: 12.9, lng: 77.5 } }),
+    "fsq-key",
+    null,
+    {
+      resolveConnections: async () => {
+        resolveCalls++;
+        return [];
+      },
+    },
+    undefined,
+    {
+      isLLMConfigured: () => true,
+      searchNearbyPlaces: async (_key, _lat, _lng, query) => {
+        capturedQuery = query;
+        return [];
+      },
+      createReplyModel: () => ({
+        async invoke() {
+          return new AIMessage("Try a local cafe!");
+        },
+      }),
+    }
+  );
+
+  assert.equal(resolveCalls, 0);
+  assert.equal(capturedQuery, "coffee");
 });

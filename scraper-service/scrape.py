@@ -2,17 +2,17 @@
 """
 Google Events scraper — Playwright + SQLite cache + stealth.
 
-Invoked by the n8n "Events Scraper" workflow via Execute Command:
-    python3 /home/ubuntu/scraper/scrape.py '{"query":"...","location":"..."}'
+Used as a Python module by scraper-service/server.py (or invoked via CLI):
+    python3 scrape.py '{"query":"...","location":"..."}'
 
 Stdout (single line of JSON) is one of:
     {"source":"cache","events":[...]}                             # cache hit
     {"source":"live","status":"OK","html":"<...>"}                # live fetch ok
-    {"source":"error","status":"BLOCKED|EMPTY|...","events":[]}   # all retries failed
+    {"source":"error","status":"BLOCKED|EMPTY|...","events":[]}   # fetch failed
 
-The n8n workflow inspects "source": when "cache" it short-circuits;
-when "live" it passes html to an Azure AI Foundry parser to extract structured events;
-when "error" it returns an empty events array to the caller.
+The Fastify API calls /scrape on the sidecar: on "cache" it returns cached events
+directly; on "live" it extracts structured events in one inference call and
+writes them back via /cache; on "error" it returns an empty events array.
 """
 
 import sys
@@ -85,6 +85,7 @@ def get_db():
 
 
 def cache_get(key: str):
+    conn = None
     try:
         conn = get_db()
         row = conn.execute(
@@ -94,10 +95,14 @@ def cache_get(key: str):
             return json.loads(row[0])
     except Exception:
         return None
+    finally:
+        if conn is not None:
+            conn.close()
     return None
 
 
 def cache_set(key: str, data):
+    conn = None
     try:
         conn = get_db()
         conn.execute(
@@ -107,6 +112,9 @@ def cache_set(key: str, data):
         conn.commit()
     except Exception:
         pass
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def scrape(query: str, location: str = ""):

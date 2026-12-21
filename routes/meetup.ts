@@ -6,9 +6,10 @@ import { verifyAccessToken, AuthError } from "../shared/auth.js";
 import { redisGet, redisSet } from "../lib/redis.js";
 import { cellToLatLngSafe } from "../shared/h3.js";
 import { config } from "../config.js";
+import { searchNearbyPlaces, type Place } from "../lib/foursquareClient.js";
+import { defaultInferenceManager, type LLMCompletionParams } from "../lib/inferenceManager.js";
 
 const MEETUP_CACHE_TTL_SECONDS = 1800; // 30 minutes
-const N8N_TIMEOUT_MS = 12_000;
 
 const SpotsQuerySchema = z.object({
   type: z
@@ -46,6 +47,22 @@ function bucketTimeOfDay(d: Date): MeetupContext["timeOfDay"] {
 
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
+function haversineDistanceMeters(
+  a: { lat: number; lng: number },
+  b: { lat: number; lng: number }
+): number {
+  const R = 6_371_000;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLng = toRad(b.lng - a.lng);
+  const lat1 = toRad(a.lat);
+  const lat2 = toRad(b.lat);
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2;
+  return Math.round(2 * R * Math.asin(Math.sqrt(h)));
+}
+
 export type MeetupRouteDeps = {
   pool: pg.Pool;
   verifyAccessToken: typeof verifyAccessToken;
@@ -53,6 +70,8 @@ export type MeetupRouteDeps = {
   redisGet: typeof redisGet;
   redisSet: typeof redisSet;
   fetchImpl: typeof fetch;
+  searchNearbyPlacesImpl: typeof searchNearbyPlaces;
+  completeImpl: (params: LLMCompletionParams) => Promise<string>;
 };
 
 export function createMeetupRoutes(overrides: Partial<MeetupRouteDeps> = {}) {
@@ -63,13 +82,23 @@ export function createMeetupRoutes(overrides: Partial<MeetupRouteDeps> = {}) {
     redisGet,
     redisSet,
     fetchImpl: fetch,
+    searchNearbyPlacesImpl: searchNearbyPlaces,
+    completeImpl: (params) => defaultInferenceManager.complete(params),
     ...overrides,
   };
 
   return async function meetupRoutes(app: FastifyInstance) {
-    const { pool, verifyAccessToken, AuthError, redisGet, redisSet, fetchImpl } = deps;
+    const {
+      pool,
+      verifyAccessToken,
+      AuthError,
+      redisGet,
+      redisSet,
+      searchNearbyPlacesImpl,
+      completeImpl,
+    } = deps;
 
-    // ─── Internal: Context endpoint called by n8n ───────────────────────────
+    // ─── Internal: Deterministic meetup context ─────────────────────────────
 
     app.get("/ai/meetup/spots/context", async (req, reply) => {
       const log = req.log;
@@ -135,18 +164,15 @@ export function createMeetupRoutes(overrides: Partial<MeetupRouteDeps> = {}) {
       }
     });
 
-    // ─── Client-facing: Trigger n8n workflow ────────────────────────────────
+    // ─── Client-facing: deterministic context + direct inference ────────────
 
     app.get("/ai/meetup/spots", async (req, reply) => {
       const log = req.log;
       try {
         let userId: string;
-        let bearerToken: string;
         try {
-          const authHeader = req.headers.authorization;
-          const user = verifyAccessToken(authHeader);
+          const user = verifyAccessToken(req.headers.authorization);
           userId = user.sub;
-          bearerToken = (authHeader || "").replace("Bearer ", "").trim();
         } catch (err) {
           if (err instanceof AuthError) {
             return reply
@@ -164,9 +190,9 @@ export function createMeetupRoutes(overrides: Partial<MeetupRouteDeps> = {}) {
         }
         const { type } = parsed.data;
 
-        // Pre-check: user must have location set; if not, fail fast (don't bother n8n)
+        // Single query for location check + profile context.
         const userResult = await pool.query(
-          'SELECT h3_cell FROM users WHERE id = $1',
+          "SELECT h3_cell, bio, interests FROM users WHERE id = $1",
           [userId]
         );
         const user = userResult.rows[0];
@@ -180,6 +206,10 @@ export function createMeetupRoutes(overrides: Partial<MeetupRouteDeps> = {}) {
           return reply
             .status(400)
             .send({ success: false, error: "location_required" });
+        }
+        const coords = cellToLatLngSafe(user.h3_cell as string);
+        if (!coords) {
+          return reply.status(400).send({ success: false, error: "location_invalid" });
         }
 
         // Cache check
@@ -196,63 +226,66 @@ export function createMeetupRoutes(overrides: Partial<MeetupRouteDeps> = {}) {
           }
         }
 
-        if (!config.n8nMeetupWebhookUrl) {
-          log.error({ event: "meetup_spots_n8n_not_configured", userId }, "n8n webhook URL not set");
-          return reply
-            .status(503)
-            .send({ success: false, error: "suggestions_unavailable" });
+        const queryByType: Record<string, string> = {
+          coffee: "coffee cafe",
+          food: "restaurant",
+          outdoor: "park",
+          bar: "bar",
+          shopping: "shopping",
+          fitness: "gym",
+          any: "popular places",
+        };
+        const places = await searchNearbyPlacesImpl(
+          config.foursquareApiKey,
+          coords.lat,
+          coords.lng,
+          queryByType[type] ?? "popular places",
+          5000
+        );
+        if (places.length === 0) {
+          return reply.status(503).send({ success: false, error: "suggestions_unavailable" });
         }
 
-        // Call n8n webhook
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), N8N_TIMEOUT_MS);
-
-        let n8nResponse: Response;
+        let raw: string;
         try {
-          n8nResponse = await fetchImpl(config.n8nMeetupWebhookUrl, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "X-N8N-Secret": config.n8nWebhookSecret,
-            },
-            body: JSON.stringify({ jwt: bearerToken, type }),
-            signal: controller.signal,
+          raw = await completeImpl({
+            systemPrompt:
+              "Select only venues from the supplied list. Return JSON with {\"spots\":[{\"name\":string,\"address\":string,\"reason\":string}]}. Keep 3-5 spots.",
+            userPrompt: JSON.stringify({
+              type,
+              profile: { bio: user.bio ?? null, interests: user.interests ?? [] },
+              places: places.map((p) => ({
+                name: p.name,
+                address: p.address,
+                types: p.types,
+                ...(typeof p.rating === "number" ? { rating: p.rating } : {}),
+              })),
+            }),
+            maxTokens: 1024,
+            temperature: 0.2,
+            jsonMode: true,
           });
         } catch (err) {
-          clearTimeout(timeout);
-          log.error({ event: "meetup_spots_n8n_call_failure", userId, err }, "n8n webhook call failed");
-          return reply
-            .status(503)
-            .send({ success: false, error: "suggestions_unavailable" });
-        }
-        clearTimeout(timeout);
-
-        if (!n8nResponse.ok) {
           log.error(
-            { event: "meetup_spots_n8n_bad_status", userId, status: n8nResponse.status },
-            "n8n webhook returned non-2xx"
+            { event: "meetup_spots_llm_failure", userId, type, err },
+            "Meet-up spots inference failed"
           );
-          return reply
-            .status(503)
-            .send({ success: false, error: "suggestions_unavailable" });
+          return reply.status(503).send({ success: false, error: "suggestions_unavailable" });
         }
 
-        let n8nBody: unknown;
+        let aiBody: unknown;
         try {
-          n8nBody = await n8nResponse.json();
-        } catch (err) {
-          log.error({ event: "meetup_spots_n8n_bad_json", userId, err }, "n8n response not JSON");
-          return reply
-            .status(503)
-            .send({ success: false, error: "suggestions_unavailable" });
+          aiBody = JSON.parse(raw);
+        } catch {
+          return reply.status(503).send({ success: false, error: "suggestions_unavailable" });
         }
-
-        const spots = extractSpots(n8nBody);
-        if (!spots) {
-          log.error({ event: "meetup_spots_n8n_bad_shape", userId, n8nBody }, "n8n response shape invalid");
-          return reply
-            .status(503)
-            .send({ success: false, error: "suggestions_unavailable" });
+        const spots = groundSpots(aiBody, places, coords);
+        if (!spots || spots.length === 0) {
+          log.warn(
+            { event: "meetup_spots_ungrounded", userId, type },
+            "Meet-up spots output did not match supplied Foursquare venues"
+          );
+          return reply.status(503).send({ success: false, error: "suggestions_unavailable" });
         }
 
         await redisSet(cacheKey, JSON.stringify(spots), MEETUP_CACHE_TTL_SECONDS);
@@ -271,6 +304,52 @@ export function createMeetupRoutes(overrides: Partial<MeetupRouteDeps> = {}) {
       }
     });
   };
+}
+
+function groundSpots(
+  body: unknown,
+  places: Place[],
+  origin: { lat: number; lng: number }
+): Spot[] | null {
+  const candidates = extractSpots(body);
+  if (!candidates) return null;
+
+  const byExactKey = new Map<string, Place>();
+  const byName = new Map<string, Place>();
+  for (const place of places) {
+    const normName = place.name.trim().toLowerCase();
+    const normAddr = place.address.trim().toLowerCase();
+    byExactKey.set(`${normName}|${normAddr}`, place);
+    if (!byName.has(normName)) byName.set(normName, place);
+  }
+
+  const grounded: Spot[] = [];
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    const normName = candidate.name.trim().toLowerCase();
+    const normAddr = candidate.address.trim().toLowerCase();
+    const matched =
+      byExactKey.get(`${normName}|${normAddr}`) ?? byName.get(normName);
+    if (!matched) continue;
+    if (seen.has(matched.placeId)) continue;
+    seen.add(matched.placeId);
+
+    const hasCoords = matched.lat !== 0 || matched.lng !== 0;
+    const distanceMeters = hasCoords
+      ? haversineDistanceMeters(origin, { lat: matched.lat, lng: matched.lng })
+      : 0;
+
+    grounded.push({
+      name: matched.name,
+      address: matched.address,
+      distanceMeters,
+      mapsUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${matched.name} ${matched.address}`)}`,
+      reason: candidate.reason.trim(),
+    });
+    if (grounded.length >= 5) break;
+  }
+
+  return grounded;
 }
 
 function extractSpots(body: unknown): Spot[] | null {

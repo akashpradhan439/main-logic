@@ -1,7 +1,5 @@
 # Headless-Chromium scraper sidecar.
-# Wraps scrape.py behind a tiny FastAPI HTTP endpoint that the n8n
-# events-scraper workflow calls. Keeping the scraper out of the n8n
-# container itself avoids bloating that image with Python + Chromium.
+# Wraps scrape.py behind a tiny FastAPI HTTP endpoint for direct API calls.
 
 FROM mcr.microsoft.com/playwright/python:v1.49.0-jammy
 

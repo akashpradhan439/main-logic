@@ -11,7 +11,6 @@ import aiRoutes from "./ai.js";
 import meetupRoutes from "./meetup.js";
 import meetupSuggestionsRoutes from "./meetup-suggestions.js";
 import assistantRoutes from "./assistant.js";
-import swarmRoutes from "./swarm.js";
 import loginRoutes from "./login.js";
 import authRoutes from "./auth.js";
 import otpRoutes from "./otp.js";
@@ -33,6 +32,5 @@ export default async function registerRoutes(app: FastifyInstance) {
   app.register(meetupRoutes);
   app.register(meetupSuggestionsRoutes);
   app.register(assistantRoutes);
-  app.register(swarmRoutes);
   app.register(svrRoutes);
 }

@@ -87,6 +87,13 @@ export class InferenceManager {
     return !!(this.apiKey && this.baseURL);
   }
 
+  public getDefaultHeaders(): Record<string, string> | undefined {
+    if (this.provider === "azure") {
+      return { ...(this.defaultHeaders ?? {}), "api-key": this.apiKey };
+    }
+    return this.defaultHeaders;
+  }
+
   /**
    * Lazily instantiates and returns the OpenAI-compatible SDK client.
    */
@@ -94,10 +101,13 @@ export class InferenceManager {
     if (!this.isConfigured()) return null;
     if (this.client) return this.client;
 
+    const defaultHeaders = this.getDefaultHeaders();
     this.client = new OpenAI({
       apiKey: this.apiKey,
       baseURL: this.baseURL,
-      defaultHeaders: this.defaultHeaders,
+      ...(defaultHeaders ? { defaultHeaders } : {}),
+      timeout: 25_000,
+      maxRetries: 0,
     });
     return this.client;
   }

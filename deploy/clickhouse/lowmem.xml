@@ -1,6 +1,6 @@
 <?xml version="1.0"?>
 <clickhouse>
-    <!-- Cap ClickHouse RAM usage so it coexists safely with api, workers, rabbitmq, and n8n -->
+    <!-- Cap ClickHouse RAM usage so it coexists safely with api and workers -->
     <max_server_memory_usage_to_ram_ratio>0.25</max_server_memory_usage_to_ram_ratio>
     <mark_cache_size>268435456</mark_cache_size>
 </clickhouse>

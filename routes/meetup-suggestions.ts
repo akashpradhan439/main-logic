@@ -4,10 +4,9 @@ import { pool } from "../lib/db.js";
 import { verifyAccessToken, AuthError } from "../shared/auth.js";
 import { redisGet, redisSet } from "../lib/redis.js";
 import { cellToLatLngSafe } from "../shared/h3.js";
-import { config } from "../config.js";
+import { defaultInferenceManager, type LLMCompletionParams } from "../lib/inferenceManager.js";
 
 const SUGGESTIONS_CACHE_TTL_SECONDS = 1800;
-const N8N_TIMEOUT_MS = 45_000;
 
 type ConnectionContext = {
   userId: string;
@@ -76,6 +75,7 @@ export type MeetupSuggestionsRouteDeps = {
   redisGet: typeof redisGet;
   redisSet: typeof redisSet;
   fetchImpl: typeof fetch;
+  completeImpl: (params: LLMCompletionParams) => Promise<string>;
 };
 
 export function createMeetupSuggestionsRoutes(
@@ -88,13 +88,125 @@ export function createMeetupSuggestionsRoutes(
     redisGet,
     redisSet,
     fetchImpl: fetch,
+    completeImpl: (params) => defaultInferenceManager.complete(params),
     ...overrides,
   };
 
   return async function meetupSuggestionsRoutes(app: FastifyInstance) {
-    const { pool, verifyAccessToken, AuthError, redisGet, redisSet, fetchImpl } = deps;
+    const { pool, verifyAccessToken, AuthError, redisGet, redisSet, completeImpl } = deps;
 
-    // ─── Internal: Context endpoint called by n8n ───────────────────────────
+    type ContextBuildResult =
+      | { ok: true; context: SuggestionsContext }
+      | { ok: false; status: 400 | 500; error: string; userNotFound?: boolean };
+
+    async function buildSuggestionsContext(
+      userId: string,
+      includeLastName: boolean
+    ): Promise<ContextBuildResult> {
+      const meResult = await pool.query(
+        "SELECT first_name, bio, interests, h3_cell, language_preference FROM users WHERE id = $1",
+        [userId]
+      );
+      const me = meResult.rows[0];
+      if (!me) {
+        return { ok: false, status: 500, error: "user_not_found", userNotFound: true };
+      }
+
+      const h3Cell = (me.h3_cell as string | null) ?? null;
+      if (!h3Cell) {
+        return { ok: false, status: 400, error: "location_required" };
+      }
+      const coords = cellToLatLngSafe(h3Cell);
+      if (!coords) {
+        return { ok: false, status: 400, error: "location_invalid" };
+      }
+
+      const connResult = await pool.query(
+        "SELECT requester_id, addressee_id, status FROM connections WHERE (requester_id = $1 OR addressee_id = $1) AND status = 'accepted'",
+        [userId]
+      );
+      const partnerIds: string[] = [];
+      for (const row of connResult.rows) {
+        const partner =
+          row.requester_id === userId ? row.addressee_id : row.requester_id;
+        if (typeof partner === "string" && partner.length > 0) {
+          partnerIds.push(partner);
+        }
+      }
+
+      let connections: ConnectionContext[] = [];
+      if (partnerIds.length > 0) {
+        const partnerSelect = includeLastName
+          ? "SELECT id, first_name, last_name, bio, interests, h3_cell FROM users WHERE id = ANY($1)"
+          : "SELECT id, first_name, bio, interests, h3_cell FROM users WHERE id = ANY($1)";
+        const partnerResult = await pool.query(partnerSelect, [partnerIds]);
+        const myInterestSet = new Set((me.interests as string[] | null) ?? []);
+        const scored = partnerResult.rows.map((p) => {
+          const cInterests = (p.interests as string[] | null) ?? [];
+          const cBio = (p.bio as string | null) ?? null;
+          const cH3 = (p.h3_cell as string | null) ?? null;
+          const sharedInterests = cInterests.filter((i) => myInterestSet.has(i));
+          const hasRichProfile =
+            (cBio?.trim().length ?? 0) > 0 && cInterests.length >= 2;
+          const nearby = cH3 !== null && cH3 === h3Cell;
+          const score =
+            sharedInterests.length * 3 +
+            (hasRichProfile ? 2 : 0) +
+            (nearby ? 1 : 0);
+          return {
+            base: {
+              userId: p.id as string,
+              firstName: p.first_name as string,
+              lastName: includeLastName ? ((p.last_name as string | null) ?? "") : "",
+              bio: cBio,
+              interests: cInterests,
+              h3Cell: cH3,
+            },
+            sharedInterests,
+            hasRichProfile,
+            nearby,
+            score,
+          };
+        });
+        scored.sort((a, b) => b.score - a.score);
+        connections = scored
+          .slice(0, DETAILED_LIMIT + ONELINER_LIMIT)
+          .map((entry, idx) => ({
+            ...entry.base,
+            suggestionType: idx < DETAILED_LIMIT ? "detailed" : "one_liner",
+            signals: {
+              sharedInterests: entry.sharedInterests,
+              hasRichProfile: entry.hasRichProfile,
+              nearby: entry.nearby,
+              score: entry.score,
+            },
+          }));
+      }
+
+      const now = new Date();
+      const languageCode = (me.language_preference as string | null) ?? "en";
+      const languageLabel = LANGUAGE_LABELS[languageCode] ?? "English";
+      return {
+        ok: true,
+        context: {
+          userId,
+          firstName: me.first_name as string,
+          bio: (me.bio as string | null) ?? null,
+          interests: (me.interests as string[] | null) ?? [],
+          language: languageCode,
+          languageLabel,
+          lat: coords.lat,
+          lng: coords.lng,
+          h3Cell,
+          timeOfDay: bucketTimeOfDay(now),
+          dayOfWeek: DAYS[now.getDay()] ?? "Unknown",
+          date: `${DAYS[now.getDay()] ?? "Unknown"}, ${MONTHS[now.getMonth()] ?? ""} ${now.getDate()}`,
+          connections,
+        },
+      };
+    }
+
+    // ─── Internal: Deterministic suggestion context ────────────────────────
 
     app.get("/ai/meetup/suggestions/context", async (req, reply) => {
       const log = req.log;
@@ -112,116 +224,21 @@ export function createMeetupSuggestionsRoutes(
           throw err;
         }
 
-        const meResult = await pool.query(
-          "SELECT first_name, bio, interests, h3_cell, language_preference FROM users WHERE id = $1",
-          [userId]
-        );
-        const me = meResult.rows[0];
-
-        if (!me) {
-          log.error(
-            { event: "meetup_suggestions_me_fetch_failure", userId },
-            "Failed to fetch user"
-          );
-          return reply
-            .status(500)
-            .send({ success: false, error: req.t("common.errors.unable_to_process") });
-        }
-
-        const h3Cell = (me.h3_cell as string | null) ?? null;
-        if (!h3Cell) {
-          return reply.status(400).send({ success: false, error: "location_required" });
-        }
-        const coords = cellToLatLngSafe(h3Cell);
-        if (!coords) {
-          return reply.status(400).send({ success: false, error: "location_invalid" });
-        }
-
-        const connResult = await pool.query(
-          "SELECT requester_id, addressee_id, status FROM connections WHERE (requester_id = $1 OR addressee_id = $1) AND status = 'accepted'",
-          [userId]
-        );
-        const connRows = connResult.rows;
-
-        const partnerIds: string[] = [];
-        for (const row of connRows) {
-          const partner =
-            row.requester_id === userId ? row.addressee_id : row.requester_id;
-          if (typeof partner === "string" && partner.length > 0) {
-            partnerIds.push(partner);
+        const built = await buildSuggestionsContext(userId, true);
+        if (!built.ok) {
+          if (built.userNotFound) {
+            log.error(
+              { event: "meetup_suggestions_me_fetch_failure", userId },
+              "Failed to fetch user"
+            );
+            return reply
+              .status(500)
+              .send({ success: false, error: req.t("common.errors.unable_to_process") });
           }
+          return reply.status(built.status).send({ success: false, error: built.error });
         }
 
-        let connections: ConnectionContext[] = [];
-        if (partnerIds.length > 0) {
-          const partnerResult = await pool.query(
-            "SELECT id, first_name, last_name, bio, interests, h3_cell FROM users WHERE id = ANY($1)",
-            [partnerIds]
-          );
-          const partnerProfiles = partnerResult.rows;
-          const myInterestSet = new Set((me.interests as string[] | null) ?? []);
-          const scored = partnerProfiles.map((p) => {
-            const cInterests = (p.interests as string[] | null) ?? [];
-            const cBio = (p.bio as string | null) ?? null;
-            const cH3 = (p.h3_cell as string | null) ?? null;
-            const sharedInterests = cInterests.filter((i) => myInterestSet.has(i));
-            const hasRichProfile =
-              (cBio?.trim().length ?? 0) > 0 && cInterests.length >= 2;
-            const nearby = cH3 !== null && cH3 === h3Cell;
-            const score =
-              sharedInterests.length * 3 +
-              (hasRichProfile ? 2 : 0) +
-              (nearby ? 1 : 0);
-            return {
-              base: {
-                userId: p.id as string,
-                firstName: p.first_name as string,
-                lastName: p.last_name as string,
-                bio: cBio,
-                interests: cInterests,
-                h3Cell: cH3,
-              },
-              sharedInterests,
-              hasRichProfile,
-              nearby,
-              score,
-            };
-          });
-          scored.sort((a, b) => b.score - a.score);
-          connections = scored
-            .slice(0, DETAILED_LIMIT + ONELINER_LIMIT)
-            .map((entry, idx) => ({
-              ...entry.base,
-              suggestionType: idx < DETAILED_LIMIT ? "detailed" : "one_liner",
-              signals: {
-                sharedInterests: entry.sharedInterests,
-                hasRichProfile: entry.hasRichProfile,
-                nearby: entry.nearby,
-                score: entry.score,
-              },
-            }));
-        }
-
-        const now = new Date();
-        const languageCode = ((me.language_preference as string | null) ?? "en");
-        const languageLabel = LANGUAGE_LABELS[languageCode] ?? "English";
-        const context: SuggestionsContext = {
-          userId,
-          firstName: me.first_name as string,
-          bio: (me.bio as string | null) ?? null,
-          interests: (me.interests as string[] | null) ?? [],
-          language: languageCode,
-          languageLabel,
-          lat: coords.lat,
-          lng: coords.lng,
-          h3Cell,
-          timeOfDay: bucketTimeOfDay(now),
-          dayOfWeek: DAYS[now.getDay()] ?? "Unknown",
-          date: `${DAYS[now.getDay()] ?? "Unknown"}, ${MONTHS[now.getMonth()] ?? ""} ${now.getDate()}`,
-          connections,
-        };
-
-        return reply.status(200).send({ success: true, context });
+        return reply.status(200).send({ success: true, context: built.context });
       } catch (err) {
         log.error(
           { event: "meetup_suggestions_context_error", err },
@@ -233,18 +250,15 @@ export function createMeetupSuggestionsRoutes(
       }
     });
 
-    // ─── Client-facing: Trigger n8n workflow ────────────────────────────────
+    // ─── Client-facing: deterministic context + direct inference ────────────
 
     app.get("/ai/meetup/suggestions", async (req, reply) => {
       const log = req.log;
       try {
         let userId: string;
-        let bearerToken: string;
         try {
-          const authHeader = req.headers.authorization;
-          const user = verifyAccessToken(authHeader);
+          const user = verifyAccessToken(req.headers.authorization);
           userId = user.sub;
-          bearerToken = (authHeader || "").replace("Bearer ", "").trim();
         } catch (err) {
           if (err instanceof AuthError) {
             return reply
@@ -254,22 +268,18 @@ export function createMeetupSuggestionsRoutes(
           throw err;
         }
 
-        const userResult = await pool.query(
-          "SELECT h3_cell FROM users WHERE id = $1",
-          [userId]
-        );
-        const user = userResult.rows[0];
-        if (!user) {
-          log.error(
-            { event: "meetup_suggestions_user_fetch_failure", userId },
-            "Failed to fetch user"
-          );
-          return reply
-            .status(500)
-            .send({ success: false, error: req.t("common.errors.unable_to_process") });
-        }
-        if (!user.h3_cell) {
-          return reply.status(400).send({ success: false, error: "location_required" });
+        const built = await buildSuggestionsContext(userId, false);
+        if (!built.ok) {
+          if (built.userNotFound) {
+            log.error(
+              { event: "meetup_suggestions_user_fetch_failure", userId },
+              "Failed to fetch user"
+            );
+            return reply
+              .status(500)
+              .send({ success: false, error: req.t("common.errors.unable_to_process") });
+          }
+          return reply.status(built.status).send({ success: false, error: built.error });
         }
 
         const cacheKey = `meetup:suggestions:${userId}`;
@@ -285,74 +295,73 @@ export function createMeetupSuggestionsRoutes(
           }
         }
 
-        if (!config.n8nMeetupSuggestionsWebhookUrl) {
-          log.error(
-            { event: "meetup_suggestions_n8n_not_configured", userId },
-            "n8n webhook URL not set"
-          );
-          return reply
-            .status(503)
-            .send({ success: false, error: "suggestions_unavailable" });
+        const ctx = built.context;
+        if (ctx.connections.length === 0) {
+          return reply.status(200).send({
+            success: true,
+            cached: false,
+            suggestions: [],
+            supervisor: {
+              approved: true,
+              attempts: 1,
+              lastFeedback: "no_connections",
+            },
+          });
         }
 
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), N8N_TIMEOUT_MS);
+        const llmConnections = ctx.connections.map((p) => ({
+          connectionId: p.userId,
+          firstName: p.firstName,
+          bio: p.bio,
+          interests: p.interests,
+          suggestionType: p.suggestionType,
+          sharedInterests: p.signals.sharedInterests,
+          nearby: p.signals.nearby,
+        }));
 
-        let n8nResponse: Response;
+        let raw: string;
         try {
-          n8nResponse = await fetchImpl(config.n8nMeetupSuggestionsWebhookUrl, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "X-N8N-Secret": config.n8nWebhookSecret,
-            },
-            body: JSON.stringify({ jwt: bearerToken }),
-            signal: controller.signal,
+          raw = await completeImpl({
+            systemPrompt:
+              `Create personalized meetup suggestions in ${ctx.languageLabel} using only supplied connections. ` +
+              `Return JSON {"suggestions":[...]}. detailed items require type, connectionId, connectionName, title, place, time, text; ` +
+              `one_liner items require type, connectionId, connectionName, text. Respect each connection's suggestionType.`,
+            userPrompt: JSON.stringify({
+              user: {
+                firstName: ctx.firstName,
+                bio: ctx.bio,
+                interests: ctx.interests,
+                timeOfDay: ctx.timeOfDay,
+                dayOfWeek: ctx.dayOfWeek,
+                date: ctx.date,
+              },
+              connections: llmConnections,
+            }),
+            maxTokens: 1400,
+            temperature: 0.3,
+            jsonMode: true,
           });
         } catch (err) {
-          clearTimeout(timeout);
           log.error(
-            { event: "meetup_suggestions_n8n_call_failure", userId, err },
-            "n8n webhook call failed"
+            { event: "meetup_suggestions_llm_failure", userId, err },
+            "Meet-up suggestions inference failed"
           );
-          return reply
-            .status(503)
-            .send({ success: false, error: "suggestions_unavailable" });
-        }
-        clearTimeout(timeout);
-
-        if (!n8nResponse.ok) {
-          log.error(
-            { event: "meetup_suggestions_n8n_bad_status", userId, status: n8nResponse.status },
-            "n8n webhook returned non-2xx"
-          );
-          return reply
-            .status(503)
-            .send({ success: false, error: "suggestions_unavailable" });
+          return reply.status(503).send({ success: false, error: "suggestions_unavailable" });
         }
 
-        let n8nBody: unknown;
+        let aiBody: unknown;
         try {
-          n8nBody = await n8nResponse.json();
-        } catch (err) {
-          log.error(
-            { event: "meetup_suggestions_n8n_bad_json", userId, err },
-            "n8n response not JSON"
-          );
-          return reply
-            .status(503)
-            .send({ success: false, error: "suggestions_unavailable" });
+          aiBody = JSON.parse(raw);
+        } catch {
+          return reply.status(503).send({ success: false, error: "suggestions_unavailable" });
         }
-
-        const result = extractSuggestions(n8nBody);
+        const result = groundSuggestions(aiBody, ctx.connections);
         if (!result) {
-          log.error(
-            { event: "meetup_suggestions_n8n_bad_shape", userId, n8nBody },
-            "n8n response shape invalid"
+          log.warn(
+            { event: "meetup_suggestions_ungrounded", userId },
+            "Meet-up suggestions output did not match supplied connections"
           );
-          return reply
-            .status(503)
-            .send({ success: false, error: "suggestions_unavailable" });
+          return reply.status(503).send({ success: false, error: "suggestions_unavailable" });
         }
 
         await redisSet(
@@ -366,8 +375,6 @@ export function createMeetupSuggestionsRoutes(
             event: "meetup_suggestions_generated",
             userId,
             count: result.suggestions.length,
-            attempts: result.attempts,
-            approved: result.approved,
           },
           "Meet-up suggestions generated"
         );
@@ -377,9 +384,9 @@ export function createMeetupSuggestionsRoutes(
           cached: false,
           suggestions: result.suggestions,
           supervisor: {
-            approved: result.approved,
-            attempts: result.attempts,
-            lastFeedback: result.lastFeedback,
+            approved: true,
+            attempts: 1,
+            lastFeedback: "",
           },
         });
       } catch (err) {
@@ -420,6 +427,29 @@ type ExtractedResult = {
   approved: boolean;
   lastFeedback: string;
 };
+
+function groundSuggestions(
+  body: unknown,
+  connections: ConnectionContext[]
+): ExtractedResult | null {
+  const extracted = extractSuggestions(body);
+  if (!extracted) return null;
+
+  const byId = new Map<string, ConnectionContext>();
+  for (const conn of connections) byId.set(conn.userId, conn);
+
+  const suggestions: SuggestionItem[] = [];
+  for (const item of extracted.suggestions) {
+    const matched = byId.get(item.connectionId);
+    if (!matched) continue;
+    suggestions.push({
+      ...item,
+      connectionName: matched.firstName,
+    });
+  }
+  if (suggestions.length === 0) return null;
+  return { ...extracted, suggestions };
+}
 
 function extractSuggestions(body: unknown): ExtractedResult | null {
   if (!body || typeof body !== "object") return null;

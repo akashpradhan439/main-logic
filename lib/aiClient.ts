@@ -245,7 +245,7 @@ export type ConnectionResolver = (ref: {
 }) => Promise<ConnectionContext[]>;
 
 /** A meet-up suggestion the user tapped "Plan it" on. The fields are free text
- * from the suggestion engine (n8n), NOT Foursquare IDs, so the assistant opens
+ * from the suggestion engine, NOT Foursquare IDs, so the assistant opens
  * the conversation grounded in the idea and searches for the named spot. */
 export type SuggestionSeed = {
   title?: string | null | undefined;
@@ -315,17 +315,13 @@ function buildAssistantSystemPrompt(ctx: AssistantUserContext): string {
 
   lines.push(
     ``,
-    `Tool usage rules — read carefully:`,
-    `- Call search_places when the user asks about a category of places to visit, eat, drink, or hang out.`,
-    `- Call search_events when the user asks about events, concerts, festivals, meetups, or things happening at a date/time.`,
-    `- Call get_place_details when the user asks for more information about a specific place that was already returned by search_places.`,
-    `- When a tool is offered, call it for any place/event question instead of answering from memory, and never invent place names, addresses, or events.`,
-    `- Tool arguments MUST exactly match the declared schema. Do NOT add extra fields like latitude, longitude, location — the server already knows the user's location.`,
-    `- search_places.query should be a short phrase (1-3 words) like 'coffee shop', 'rooftop bar', 'park', 'gym'. Do not include location words — the server already knows the user's coordinates.`,
-    `- If the user is just chatting or asking general advice, reply directly without calling any tool.`,
+    `Live-context rules — read carefully:`,
+    `- Use only place, event, people, and connection data supplied in the deterministic live context.`,
+    `- Never invent place names, addresses, venues, events, or people.`,
+    `- If the user is just chatting or asking general advice, reply directly without inventing live-data details.`,
     ``,
-    `After receiving tool results, write a warm, conversational reply that weaves in the specific names returned.`,
-    `If no results were found, acknowledge it gracefully (e.g., "I couldn't find any nearby right now") and offer one or two general suggestions based on the user's interests. Do not retry or invent another search.`,
+    `When live context is present, write a warm, conversational reply that uses the supplied names and details.`,
+    `If no results were found, acknowledge it gracefully (e.g., "I couldn't find any nearby right now") and offer one or two general suggestions based on the user's interests.`,
     ``,
     languageInstruction(ctx.language),
     `Keep replies concise (2-4 sentences). Never fabricate place names, addresses, ratings, or events.`,
@@ -840,7 +836,7 @@ export async function classifyTurn(
   }
 }
 
-export async function chatWithAssistant(
+async function legacyChatWithAssistant(
   history: Array<{ role: "user" | "assistant"; content: string }>,
   userMessage: string,
   userContext: AssistantUserContext,
@@ -1205,9 +1201,281 @@ export async function chatWithAssistant(
   return { reply, cards, rememberedConnections: remembered };
 }
 
-// The classifier selects only the tools relevant to a turn. Pass 1 offers those
-// tool schemas, pass 1 tool_calls are executed with Promise.all, and pass 2
-// combines results into the final grounded reply.
+// Deterministic single-call flow: resolve accepted connections, fetch grounded
+// place/event/people context without tool-calling round-trips, sanitize live
+// context to exclude internal IDs and coordinates, then generate one reply.
+
+const NON_NAME_WORDS = new Set([
+  "a", "an", "the", "my", "our", "your", "their", "his", "her", "me", "us", "you", "i",
+  "it", "them", "this", "that", "these", "those", "some", "any", "someone", "anyone",
+  "friends", "friend", "people", "everyone", "milk", "sugar", "ice", "oat", "soy",
+  "wifi", "parking", "seating", "outdoor", "views", "view", "music", "live", "grill",
+  "bar", "cafe", "coffee", "tea", "cake", "food", "dinner", "lunch", "breakfast",
+  "drinks", "drink", "ramen", "pizza", "sushi", "good", "great", "nice", "cheap",
+  "quiet", "cozy", "fast", "free", "open", "late", "early", "tonight", "today",
+  "tomorrow", "weekend", "evening", "morning", "afternoon", "night", "now", "here",
+  "there", "nearby", "near", "around", "grab", "find", "eat", "go", "get", "meet",
+  "check", "see", "do", "have", "try", "visit", "for", "at", "in", "on", "to", "or",
+  "more", "less", "something", "anything", "places", "place", "events", "event",
+  "concerts", "concert", "festivals", "festival", "show", "shows", "kids", "family",
+  "pets", "dogs", "dog",
+]);
+
+const PLACE_KEYWORD_RE =
+  /\b(ramen|pizza|sushi|burger|burgers|tacos?|bakery|bakeries|dessert|ice cream|brunch|breakfast|lunch|dinner|rooftop bar|coffee shop|coffeeshop|coffee|cafe|cafes|restaurant|restaurants|bar|bars|pub|pubs|food|gym|fitness|park|parks|museum|museums|gallery|shopping|shop|mall|bookstore)\b/i;
+
+function extractMentionedConnectionName(userMessage: string): string | null {
+  const re = /\b(?:with|and)\s+([A-Za-z][A-Za-z'’-]*)(?:\s+([A-Za-z][A-Za-z'’-]*))?/giu;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(userMessage)) !== null) {
+    const first = match[1]?.trim();
+    if (!first) continue;
+    const firstLower = first.toLowerCase();
+    if (first.length < 2 || NON_NAME_WORDS.has(firstLower)) continue;
+
+    // Require an uppercase second token to avoid capturing trailing nouns/time words
+    // such as "with Alex tonight" or "with Alex nearby".
+    const second = match[2]?.trim();
+    if (
+      second &&
+      /^[A-Z]/.test(second) &&
+      !NON_NAME_WORDS.has(second.toLowerCase())
+    ) {
+      return `${first} ${second}`;
+    }
+    return first;
+  }
+  return null;
+}
+
+function extractPlaceSearchQuery(userMessage: string): string {
+  const cleaned = userMessage
+    .replace(/[?!.]+$/g, "")
+    .replace(/\b(?:with|and)\s+[A-Za-z][A-Za-z'’-]*(?:\s+[A-Z][A-Za-z'’-]*)?(?=\s|$)/gi, " ")
+    .replace(/\b(?:tonight|today|tomorrow|this\s+(?:evening|morning|afternoon|weekend)|right\s+now|near\s+me|nearby|around\s+here|halfway\s+between\s+us)\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const keywordMatch = cleaned.match(PLACE_KEYWORD_RE);
+  if (keywordMatch?.[1]) {
+    return keywordMatch[1].toLowerCase();
+  }
+
+  const verbMatch = cleaned.match(
+    /(?:find|search|recommend|good|best|grab|try|get)\s+(?:a\s+|an\s+|some\s+)?(.{1,40})/i
+  );
+  const candidate = verbMatch?.[1]?.trim();
+  return candidate && candidate.length >= 2 ? candidate : "popular places";
+}
+
+function extractEventQueryAndLocation(userMessage: string): {
+  query: string;
+  location: string | null;
+} {
+  const inMatch = userMessage.match(
+    /\bin\s+([A-Za-z][A-Za-z\s'-]{1,40}?)(?:\s+(?:tonight|today|tomorrow|this\s+(?:week|weekend|month|evening|afternoon|morning)|next\s+(?:week|weekend|month))|[?.!,]|$)/i
+  );
+  const location = inMatch?.[1]?.trim() || null;
+  const query = userMessage.trim().slice(0, 120);
+  return { query, location };
+}
+
+function sanitizePlaceForLLM(place: Place) {
+  return {
+    name: place.name,
+    address: place.address,
+    ...(typeof place.rating === "number" ? { rating: place.rating } : {}),
+    types: place.types,
+    ...(place.website ? { website: place.website } : {}),
+  };
+}
+
+function sanitizeCardForLLM(card: AssistantCard) {
+  if (card.type === "places") {
+    return { type: card.type, data: card.data.map(sanitizePlaceForLLM) };
+  }
+  if (card.type === "place_detail") {
+    return { type: card.type, data: sanitizePlaceForLLM(card.data) };
+  }
+  if (card.type === "connections") {
+    return {
+      type: card.type,
+      data: card.data.map((c) => ({ name: c.name, interests: c.interests })),
+    };
+  }
+  if (card.type === "people") {
+    return {
+      type: card.type,
+      data: card.data.map((p) => ({ name: p.name, interests: p.interests })),
+    };
+  }
+  return { type: card.type, data: card.data };
+}
+
+export async function chatWithAssistant(
+  history: Array<{ role: "user" | "assistant"; content: string }>,
+  userMessage: string,
+  userContext: AssistantUserContext,
+  foursquareApiKey: string,
+  tappedPlace: Place | null = null,
+  connectionOptions: AssistantConnectionOptions = {},
+  onStep: AssistantStepEmit = NOOP_STEP,
+  deps: AssistantDeps = {}
+): Promise<{
+  reply: string;
+  cards: AssistantCard[];
+  rememberedConnections: ConnectionContext[];
+}> {
+  const checkConfigured = deps.isLLMConfigured ?? isLLMConfigured;
+  if (!checkConfigured()) {
+    throw new Error(
+      "Inference provider not configured. Set GEMINI_API_KEY (or LLM_API_KEY) and LLM_BASE_URL."
+    );
+  }
+
+  const makeReplyModel = deps.createReplyModel ?? createReplyModel;
+  const searchPlacesFn = deps.searchNearbyPlaces ?? searchNearbyPlaces;
+  const getPlaceDetailsFn = deps.getPlaceDetails ?? getPlaceDetails;
+  const scrapeEventsFn = deps.scrapeGoogleEvents ?? scrapeGoogleEvents;
+  const remembered: ConnectionContext[] = [];
+  for (const connection of connectionOptions.rememberedConnections ?? []) {
+    if (connection && typeof connection.userId === "string" &&
+        !remembered.some((item) => item.userId === connection.userId)) {
+      remembered.push(connection);
+    }
+  }
+
+  const cards: AssistantCard[] = [];
+  if (tappedPlace) cards.push({ type: "place_detail", data: tappedPlace });
+
+  const lower = userMessage.toLowerCase();
+  let activeConnection = remembered.at(-1) ?? null;
+
+  // Resolve a newly mentioned accepted connection deterministically. This
+  // preserves ambiguity handling and connection switching without an extra
+  // routing-model call.
+  if (connectionOptions.resolveConnections) {
+    const name = extractMentionedConnectionName(userMessage);
+    const alreadyActive =
+      name !== null &&
+      activeConnection !== null &&
+      activeConnection.name.toLowerCase().split(/\s+/).includes(name.toLowerCase());
+    if (name && !alreadyActive) {
+      const matches = await connectionOptions.resolveConnections({ name });
+      if (matches.length > 1) {
+        const chooserCard: AssistantCard = {
+          type: "connections",
+          data: matches.map((match) => ({
+            userId: match.userId,
+            name: match.name,
+            interests: match.interests,
+          })),
+        };
+        cards.push(chooserCard);
+        const messages: BaseMessage[] = [
+          new SystemMessage(
+            `Several accepted connections match "${name}". Briefly ask the user which one they mean; do not run place searches or assume a person.`
+          ),
+          new HumanMessage(userMessage),
+        ];
+        const streamToken = onStep === NOOP_STEP ? undefined : (delta: string) =>
+          onStep({ type: "token", delta });
+        const reply = await completeReply(makeReplyModel(), messages, streamToken);
+        for (const card of cards) onStep({ type: "card", card });
+        return { reply, cards, rememberedConnections: remembered };
+      }
+      if (matches.length === 1) {
+        const match = matches[0];
+        if (match) {
+          if (!remembered.some((item) => item.userId === match.userId)) {
+            remembered.push(match);
+          }
+          activeConnection = match;
+        }
+      }
+    }
+  }
+
+  const center = midpoint(userContext.coords, activeConnection?.coords ?? null);
+  const placeIntent =
+    /\b(?:place|places|restaurant|restaurants|cafe|cafes|coffee|bar|bars|food|dinner|lunch|gym|park|shop|shopping|ramen|pizza|sushi)\b/i.test(lower);
+  const eventIntent =
+    /\b(?:events?|concert|concerts|festival|festivals|happening)\b/i.test(lower);
+  const peopleIntent = /(nearby people|people nearby|who.*near|find.*people)/i.test(lower);
+
+  const suggestionSeed = connectionOptions.suggestionSeed;
+  if (!tappedPlace && suggestionSeed?.place && center) {
+    const wanted = suggestionSeed.place.trim();
+    onStep({ type: "agent", agent: "researcher", message: `Resolving exact place "${wanted}"` });
+    const matches = await searchPlacesFn(
+      foursquareApiKey,
+      center.lat,
+      center.lng,
+      wanted,
+      5000
+    );
+    const exact =
+      matches.find((place) => place.name.trim().toLowerCase() === wanted.toLowerCase()) ??
+      matches[0] ??
+      null;
+    if (exact) {
+      const enriched = await getPlaceDetailsFn(foursquareApiKey, exact.placeId);
+      cards.push({ type: "place_detail", data: enriched ?? exact });
+      onStep({ type: "agent", agent: "critic", message: `Grounded in exact place: ${exact.name}` });
+    }
+  } else if (!tappedPlace && placeIntent && center) {
+    const query = extractPlaceSearchQuery(userMessage);
+    const places = await searchPlacesFn(
+      foursquareApiKey,
+      center.lat,
+      center.lng,
+      query,
+      5000
+    );
+    if (places.length) cards.push({ type: "places", data: places });
+  }
+  if (!tappedPlace && eventIntent) {
+    const { query, location } = extractEventQueryAndLocation(userMessage);
+    const events = await scrapeEventsFn(query, location);
+    if (events.length) cards.push({ type: "events", data: events });
+  }
+  if (peopleIntent && connectionOptions.findNearbyPeople) {
+    const people = await connectionOptions.findNearbyPeople();
+    if (people.length) cards.push({ type: "people", data: people });
+  }
+
+  const systemPrompt = buildAssistantSystemPrompt(userContext);
+  const messages: BaseMessage[] = [new SystemMessage(systemPrompt)];
+  const summary = connectionOptions.summary?.trim();
+  if (summary) messages.push(new SystemMessage(`Summary of earlier conversation:\n${summary}`));
+  messages.push(...toHistoryMessages(history));
+  const sanitizedConnection = activeConnection
+    ? { name: activeConnection.name, interests: activeConnection.interests }
+    : null;
+  const sanitizedSeed =
+    suggestionSeed && (suggestionSeed.title || suggestionSeed.place || suggestionSeed.time)
+      ? {
+          ...(suggestionSeed.title ? { title: suggestionSeed.title } : {}),
+          ...(suggestionSeed.place ? { place: suggestionSeed.place } : {}),
+          ...(suggestionSeed.time ? { time: suggestionSeed.time } : {}),
+        }
+      : null;
+  messages.push(new SystemMessage(
+    `Deterministic live context:\n${JSON.stringify({
+      tappedPlace: tappedPlace ? sanitizePlaceForLLM(tappedPlace) : null,
+      activeConnection: sanitizedConnection,
+      ...(sanitizedSeed ? { suggestionSeed: sanitizedSeed } : {}),
+      cards: cards.map(sanitizeCardForLLM),
+    })}`
+  ));
+  messages.push(new HumanMessage(userMessage));
+
+  for (const card of cards) onStep({ type: "card", card });
+  const streamToken = onStep === NOOP_STEP ? undefined : (delta: string) =>
+    onStep({ type: "token", delta });
+  const reply = await completeReply(makeReplyModel(), messages, streamToken);
+  return { reply, cards, rememberedConnections: remembered };
+}
 
 /**
  * Compacts older assistant conversation turns (plus an optional prior summary)

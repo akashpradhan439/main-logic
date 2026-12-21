@@ -43,14 +43,18 @@ export function createAssistantChatModel({
     maxTokens,
     usePenalties = false,
 }: AssistantChatModelOptions): ChatOpenAI {
+    const defaultHeaders = defaultInferenceManager.getDefaultHeaders();
     return new ChatOpenAI({
         apiKey: config.llmApiKey,
         model,
         temperature,
         maxTokens,
+        timeout: 25_000,
+        maxRetries: 0,
         configuration: {
             baseURL:
                 defaultInferenceManager.getBaseURL(),
+            ...(defaultHeaders ? { defaultHeaders } : {}),
         },
         ...(usePenalties ?
             getLangChainPenaltyParams() : {}),

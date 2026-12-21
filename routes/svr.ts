@@ -8,7 +8,12 @@ import {
   getSvrBackup, upsertSvrBackupSeed, updateSvrBlobs, 
   incrementGuessCountAndGet, deleteSvrBackup 
 } from "../lib/svr.js";
-import { generateOprfSeed, oprfEvaluate } from "../lib/oprf.js";
+import {
+  generateOprfSeed,
+  oprfEvaluate,
+  validateBlindedElement,
+  InvalidBlindedElementError,
+} from "../lib/oprf.js";
 
 function isValidBase64(s: string): boolean {
   if (s.length === 0) return false;
@@ -51,12 +56,14 @@ export default async function svrRoutes(app: FastifyInstance) {
         return reply.status(400).send({ error: parsed.error.flatten().fieldErrors });
       }
 
+      const blindedElement = Buffer.from(parsed.data.blinded_element, "base64");
+      validateBlindedElement(blindedElement);
+
       // H1: Always generate a fresh seed for backup creation. The old seed
       // is rotated and oprf_key_version is bumped atomically in the DB.
       oprfSeed = await generateOprfSeed();
       await upsertSvrBackupSeed(pool, user.sub, oprfSeed);
 
-      const blindedElement = Buffer.from(parsed.data.blinded_element, "base64");
       const evaluated = await oprfEvaluate(blindedElement, oprfSeed);
 
       req.log.info({ event: "svr_backup_evaluate", userId: user.sub, requestId }, "SVR backup OPRF evaluation completed");
@@ -67,6 +74,9 @@ export default async function svrRoutes(app: FastifyInstance) {
     } catch (err) {
       if (err instanceof AuthError) {
         return reply.status(err.status).send({ error: err.message });
+      }
+      if (err instanceof InvalidBlindedElementError) {
+        return reply.status(400).send({ error: err.message });
       }
       req.log.error({ requestId, err }, "SVR backup evaluate error");
       return reply.status(500).send({ error: "Internal server error" });
@@ -136,6 +146,9 @@ export default async function svrRoutes(app: FastifyInstance) {
         return reply.status(400).send({ error: parsed.error.flatten().fieldErrors });
       }
 
+      const blindedElement = Buffer.from(parsed.data.blinded_element, "base64");
+      validateBlindedElement(blindedElement);
+
       const backup = await getSvrBackup(pool, user.sub);
       if (!backup || backup.encryptedBlob.length === 0) {
         return reply.status(404).send({ error: "No SVR backup found" });
@@ -162,7 +175,6 @@ export default async function svrRoutes(app: FastifyInstance) {
       }
 
       oprfSeed = backup.oprfSeed;
-      const blindedElement = Buffer.from(parsed.data.blinded_element, "base64");
       const evaluated = await oprfEvaluate(blindedElement, oprfSeed);
 
       req.log.info({ event: "svr_restore_evaluate", userId: user.sub, remaining, requestId }, "SVR restore OPRF evaluation completed");
@@ -176,6 +188,9 @@ export default async function svrRoutes(app: FastifyInstance) {
     } catch (err) {
       if (err instanceof AuthError) {
         return reply.status(err.status).send({ error: err.message });
+      }
+      if (err instanceof InvalidBlindedElementError) {
+        return reply.status(400).send({ error: err.message });
       }
       req.log.error({ requestId, err }, "SVR restore evaluate error");
       return reply.status(500).send({ error: "Internal server error" });
