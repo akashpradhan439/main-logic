@@ -34,9 +34,9 @@ export function isRetryableConnectionError(error: unknown): boolean {
       /connection terminated due to connection timeout/i.test(message) ||
       /connection terminated unexpectedly/i.test(message) ||
       /connection reset/i.test(message) ||
-      /timeout exceeded when trying to connect/i.test(message) ||
       /socket hang up/i.test(message) ||
-      /client has encountered a network error/i.test(message)
+      /client has encountered a network error/i.test(message) ||
+      /timeout exceeded when trying to connect/i.test(message)
     ) {
       return true;
     }

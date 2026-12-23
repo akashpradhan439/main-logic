@@ -16,6 +16,12 @@ test("classifies PostgreSQL connection failures as retryable", () => {
   );
   assert.equal(isRetryableConnectionError({ message: "syntax error" }), false);
   assert.equal(isRetryableConnectionError({ code: "23505" }), false);
+  assert.equal(
+    isRetryableConnectionError({
+      message: "timeout exceeded when trying to connect",
+    }),
+    true
+  );
 });
 
 test("retries a transient connection failure once", async () => {
@@ -23,7 +29,7 @@ test("retries a transient connection failure once", async () => {
   const result = await withConnectionRetry(async () => {
     attempts++;
     if (attempts === 1) {
-      throw new Error("Connection terminated unexpectedly");
+      throw new Error("timeout exceeded when trying to connect");
     }
     return "ok";
   }, 1, 0);
