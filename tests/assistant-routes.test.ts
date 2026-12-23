@@ -293,3 +293,138 @@ test("POST /assistant/compact compacts older prefix, keeps recent turns, and pre
 
   await app.close();
 });
+
+test("POST /assistant/chat streams agent steps, tokens, cards, and completion over SSE", async () => {
+  const queries: string[] = [];
+  const app = buildApp(queries, async (...args: unknown[]) => {
+    const onStep = args[6] as (
+      step:
+        | { type: "agent"; agent: "planner"; message: string }
+        | { type: "token"; delta: string }
+        | {
+            type: "card";
+            card: {
+              type: "places";
+              data: Array<{
+                placeId: string;
+                name: string;
+                address: string;
+                lat: number;
+                lng: number;
+                types: string[];
+              }>;
+            };
+          }
+    ) => void;
+    onStep({ type: "agent", agent: "planner", message: "Classifying intent" });
+    onStep({ type: "token", delta: "Here " });
+    onStep({ type: "token", delta: "is a pick." });
+    onStep({
+      type: "card",
+      card: {
+        type: "places",
+        data: [{
+          placeId: "fsq-123",
+          name: "Cafe Dori",
+          address: "Test address",
+          lat: 1,
+          lng: 2,
+          types: ["cafe"],
+        }],
+      },
+    });
+    return {
+      reply: "Here is a pick.",
+      cards: [{
+        type: "places",
+        data: [{
+          placeId: "fsq-123",
+          name: "Cafe Dori",
+          address: "Test address",
+          lat: 1,
+          lng: 2,
+          types: ["cafe"],
+        }],
+      }],
+      rememberedConnections: [],
+    };
+  });
+
+  await app.listen({ port: 0, host: "127.0.0.1" });
+  const address = app.server.address();
+  if (!address || typeof address === "string") throw new Error("Test server has no address");
+
+  const response = await fetch(`http://127.0.0.1:${address.port}/assistant/chat`, {
+    method: "POST",
+    headers: {
+      authorization: "Bearer token",
+      accept: "text/event-stream",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ message: "Find a cafe" }),
+  });
+
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-type") ?? "", /text\/event-stream/);
+  const stream = await response.text();
+  assert.match(stream, /event: step\ndata:/);
+  assert.match(stream, /event: token\ndata:/);
+  assert.match(stream, /event: card\ndata:/);
+  assert.match(stream, /event: complete\ndata:/);
+  assert.ok(stream.includes('"delta":"Here "'));
+  assert.ok(stream.includes('"delta":"is a pick."'));
+  assert.ok(
+    stream.includes(
+      '"reply":"Here is a pick.","cards":[{"type":"places","data":[{"placeId":"fsq-123","name":"Cafe Dori","address":"Test address","lat":1,"lng":2,"types":["cafe"]}]}],"rememberedConnectionIds":[]}'
+    )
+  );
+
+  await app.close();
+});
+
+test("POST /assistant/chat does not use SSE when text/event-stream is unacceptable", async () => {
+  const queries: string[] = [];
+  const app = buildApp(queries, async () => ({
+    reply: "JSON reply",
+    cards: [],
+    rememberedConnections: [],
+  }));
+
+  const response = await app.inject({
+    method: "POST",
+    url: "/assistant/chat",
+    headers: {
+      authorization: "Bearer token",
+      accept: "text/event-stream;q=0, application/json",
+    },
+    payload: { message: "Find a cafe" },
+  });
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers["content-type"]?.includes("application/json"), true);
+  assert.equal(response.json().reply, "JSON reply");
+  await app.close();
+});
+
+test("POST /assistant/chat does not use SSE for malformed quality values", async () => {
+  const queries: string[] = [];
+  const app = buildApp(queries, async () => ({
+    reply: "JSON reply",
+    cards: [],
+    rememberedConnections: [],
+  }));
+
+  const response = await app.inject({
+    method: "POST",
+    url: "/assistant/chat",
+    headers: {
+      authorization: "Bearer token",
+      accept: "text/event-stream;q=bogus, application/json;q=0.5",
+    },
+    payload: { message: "Find a cafe" },
+  });
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.json().reply, "JSON reply");
+  await app.close();
+});

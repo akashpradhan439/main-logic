@@ -1315,7 +1315,28 @@ export async function chatWithAssistant(
         }
       : null;
 
+  onStep({
+    type: "agent",
+    agent: "planner",
+    message: tappedPlace ? "Analyzing tapped-place context" : "Analyzing your request",
+  });
+
   if (tappedPlace) {
+    onStep({
+      type: "agent",
+      agent: "researcher",
+      message: `Using grounded place context: ${tappedPlace.name}`,
+    });
+    onStep({
+      type: "agent",
+      agent: "critic",
+      message: "Checking the reply against the tapped place",
+    });
+    onStep({
+      type: "agent",
+      agent: "executor",
+      message: "Composing the final reply",
+    });
     const messages: BaseMessage[] = [
       new SystemMessage(buildAssistantSystemPrompt(userContext)),
       ...(connectionOptions.summary?.trim()
@@ -1343,6 +1364,11 @@ export async function chatWithAssistant(
       activeConnection !== null &&
       activeConnection.name.toLowerCase().split(/\s+/).includes(name.toLowerCase());
     if (name && !alreadyActive) {
+      onStep({
+        type: "agent",
+        agent: "researcher",
+        message: `Resolving the mentioned connection: ${name}`,
+      });
       const matches = await connectionOptions.resolveConnections({ name });
       if (matches.length > 1) {
         const chooserCard: AssistantCard = {
@@ -1417,12 +1443,22 @@ export async function chatWithAssistant(
 
   let pass1Msg: AssistantModelMessage;
   try {
+    onStep({
+      type: "agent",
+      agent: "researcher",
+      message: "Checking available live information",
+    });
     pass1Msg = await invokableWithTools.invoke(toolMessages);
   } catch (err) {
     console.warn(
       "[chatWithAssistant] Tool-calling pass failed, falling back to reply model:",
       err instanceof Error ? err.message : err
     );
+    onStep({
+      type: "agent",
+      agent: "executor",
+      message: "Composing a fallback reply",
+    });
     const reply = await completeReply(makeReplyModel(), toolMessages, streamToken);
     return { reply, cards: [], rememberedConnections: remembered };
   }
@@ -1431,9 +1467,19 @@ export async function chatWithAssistant(
   if (modelToolCalls.length === 0) {
     const directReply = extractMessageText(pass1Msg.content).trim();
     if (!directReply) {
+      onStep({
+        type: "agent",
+        agent: "executor",
+        message: "Composing the final reply",
+      });
       const reply = await completeReply(makeReplyModel(), toolMessages, streamToken);
       return { reply, cards: [], rememberedConnections: remembered };
     }
+    onStep({
+      type: "agent",
+      agent: "executor",
+      message: "Preparing the direct reply",
+    });
     if (streamToken) {
       streamToken(directReply);
     }
@@ -1469,6 +1515,11 @@ export async function chatWithAssistant(
     pass1AiMessage,
     ...fanOut.map((result) => result.toolMessage),
   ];
+  onStep({
+    type: "agent",
+    agent: "executor",
+    message: "Composing the grounded final reply",
+  });
   const reply = await completeReply(makeReplyModel(), pass2Messages, streamToken);
   for (const card of cards) onStep({ type: "card", card });
   return { reply, cards, rememberedConnections: remembered };

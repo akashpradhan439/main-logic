@@ -8,6 +8,7 @@ import {
   chatWithAssistant,
   compactAssistantHistory,
   type AssistantUserContext,
+  type AssistantStep,
 } from "../lib/aiClient.js";
 import { getPlaceDetails, type Place } from "../lib/foursquareClient.js";
 import {
@@ -67,6 +68,71 @@ const CompactSchema = z
   .strict();
 
 type HistoryItemInput = z.infer<typeof HistoryItemSchema>;
+
+function acceptsAssistantSse(acceptHeader: string | undefined): boolean {
+  if (!acceptHeader) return false;
+
+  const ranges = acceptHeader.split(",").map((part, index) => {
+    const [mediaTypeRaw, ...params] = part.trim().split(";");
+    let quality = 1;
+    let invalidQuality = false;
+    for (const param of params) {
+      const [name, value] = param.trim().split("=");
+      if (name?.trim().toLowerCase() === "q") {
+        const normalized = value?.trim() ?? "";
+        if (!/^(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)$/.test(normalized)) {
+          invalidQuality = true;
+        } else {
+          quality = Number(normalized);
+        }
+      }
+    }
+    return {
+      mediaType: mediaTypeRaw?.trim().toLowerCase() ?? "",
+      quality: invalidQuality ? 0 : quality,
+      index,
+    };
+  });
+
+  const qualityFor = (mediaType: string): number => {
+    const [type, subtype] = mediaType.split("/");
+    const matches = ranges
+      .map((range) => {
+        const [rangeType, rangeSubtype] = range.mediaType.split("/");
+        if (
+          range.mediaType === "*/*" ||
+          (rangeType === type && rangeSubtype === "*") ||
+          (rangeType === "*" && rangeSubtype === "*") ||
+          range.mediaType === mediaType
+        ) {
+          const specificity =
+            range.mediaType === mediaType
+              ? 2
+              : rangeType !== "*" && rangeSubtype === "*"
+                ? 1
+                : 0;
+          return { ...range, specificity };
+        }
+        return null;
+      })
+      .filter(
+        (range): range is (typeof ranges)[number] & { specificity: number } =>
+          range !== null
+      );
+    if (matches.length === 0) return 0;
+    matches.sort(
+      (a, b) =>
+        b.specificity - a.specificity ||
+        a.index - b.index
+    );
+    return matches[0]?.quality ?? 0;
+  };
+
+  const sseQuality = qualityFor("text/event-stream");
+  if (sseQuality <= 0) return false;
+  const jsonQuality = qualityFor("application/json");
+  return jsonQuality === 0 || sseQuality >= jsonQuality;
+}
 
 function formatHistoryForLLM(
   items: HistoryItemInput[]
@@ -254,21 +320,91 @@ export function createAssistantRoutes(overrides: Partial<AssistantRouteDeps> = {
           }
         }
 
+        const wantsSse = acceptsAssistantSse(req.headers.accept);
+
+        const chatOptions = {
+          rememberedConnections: seededRemembered,
+          resolveConnections: (ref: Parameters<typeof findAcceptedConnections>[2]) =>
+            findAcceptedConnections(db, userId, ref),
+          findNearbyPeople: () => findNearbyPeople(db, userId),
+          suggestionSeed: suggestion
+            ? { title: suggestion.title, place: suggestion.place, time: suggestion.time }
+            : undefined,
+          summary: clientSummary,
+        };
+
+        if (wantsSse) {
+          reply.hijack();
+          reply.raw.writeHead(200, {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+          });
+
+          const send = (event: string, data: unknown) => {
+            if (!reply.raw.writableEnded && !reply.raw.destroyed) {
+              reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+            }
+          };
+
+          try {
+            const { reply: aiReply, cards, rememberedConnections } =
+              await chatWithAssistant(
+                history,
+                message,
+                userContext,
+                foursquareApiKey,
+                tappedPlace,
+                chatOptions,
+                (step: AssistantStep) => {
+                  if (step.type === "agent") {
+                    send("step", { agent: step.agent, message: step.message });
+                  } else if (step.type === "token") {
+                    send("token", { delta: step.delta });
+                  } else if (step.type === "card") {
+                    send("card", { card: step.card });
+                  }
+                }
+              );
+
+            const rememberedConnectionIds = rememberedConnections.map((c) => c.userId);
+
+            log.info(
+              {
+                event: "assistant_chat_completed",
+                userId,
+                historyLength: history.length,
+                cardCount: cards.length,
+                cardTypes: cards.map((c) => c.type),
+                messageLength: message.length,
+                replyLength: aiReply.length,
+                transport: "sse",
+              },
+              "Assistant chat completed (stateless)"
+            );
+
+            send("complete", { reply: aiReply, cards, rememberedConnectionIds });
+            reply.raw.end();
+            return;
+          } catch (err) {
+            log.error(
+              { event: "assistant_chat_error", err, transport: "sse" },
+              "Unexpected error in streaming POST /assistant/chat"
+            );
+            send("error", { error: req.t("common.errors.unable_to_process") });
+            reply.raw.end();
+            return;
+          }
+        }
+
         const { reply: aiReply, cards, rememberedConnections } = await chatWithAssistant(
           history,
           message,
           userContext,
           foursquareApiKey,
           tappedPlace,
-          {
-            rememberedConnections: seededRemembered,
-            resolveConnections: (ref) => findAcceptedConnections(db, userId, ref),
-            findNearbyPeople: () => findNearbyPeople(db, userId),
-            suggestionSeed: suggestion
-              ? { title: suggestion.title, place: suggestion.place, time: suggestion.time }
-              : undefined,
-            summary: clientSummary,
-          }
+          chatOptions
         );
 
         const rememberedConnectionIds = rememberedConnections.map((c) => c.userId);
@@ -282,6 +418,7 @@ export function createAssistantRoutes(overrides: Partial<AssistantRouteDeps> = {
             cardTypes: cards.map((c) => c.type),
             messageLength: message.length,
             replyLength: aiReply.length,
+            transport: "json",
           },
           "Assistant chat completed (stateless)"
         );

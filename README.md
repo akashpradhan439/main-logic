@@ -52,6 +52,24 @@ flowchart LR
 | `GET /ai/connections/suggestions` | Generates connection suggestions from application data. |
 | `POST /ai/interests/suggestions` | Generates interest suggestions from user input/profile. |
 
+### Assistant chat streaming
+
+Send `Accept: text/event-stream` on `POST /assistant/chat` to receive the
+assistant's live progress and answer as SSE events. Requests without that
+Accept header retain the existing JSON response.
+
+| SSE event | Payload |
+|---|---|
+| `step` | `{ "agent": "planner" \| "researcher" \| "executor" \| "critic", "message": string }` |
+| `token` | `{ "delta": string }` |
+| `card` | `{ "card": <assistant card> }` |
+| `complete` | `{ "reply": string, "cards": <assistant cards>, "rememberedConnectionIds": string[] }` |
+| `error` | `{ "error": string }` |
+
+`token` events are incremental answer text; `complete.reply` is the canonical
+full reply. SSE is an assistant-request stream, so no persistent stream
+connection or replay cursor is required.
+
 ### Events Scraper Sidecar (`scraper-service/`)
 
 Google Events fetching runs in a small Playwright + FastAPI sidecar backed by a persistent SQLite cache (`/data/events_cache.db`):
