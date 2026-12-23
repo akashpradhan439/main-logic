@@ -1,0 +1,15 @@
+# Local HTTP override for observability/docker-compose.yml
+# Usage:
+#   docker compose -f observability/docker-compose.yml -f observability/docker-compose.local.yml up -d
+
+services:
+  node-exporter:
+    volumes: !override
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host:ro
+
+  grafana:
+    environment:
+      - GF_SERVER_ROOT_URL=http://localhost/grafana/
+      - GF_SECURITY_COOKIE_SECURE=false

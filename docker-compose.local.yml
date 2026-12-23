@@ -1,0 +1,215 @@
+# Full local Docker stack mirroring the production VM
+# (PostgreSQL + Redis + RabbitMQ + Scraper + API + 3 Workers + Nginx).
+#
+# First time setup:
+#   docker network create mainlogic-observability
+#   docker compose -f docker-compose.local.yml up -d --build
+#
+# Endpoints:
+#   API (via Nginx):   http://localhost
+#   API (direct):      http://localhost:3000
+#   PostgreSQL:        localhost:5432
+#   Redis:             localhost:6379
+#   RabbitMQ UI:       http://localhost:15672 (guest / guest)
+#   Scraper sidecar:   http://localhost:8080
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: mainlogic-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-main_logic_db}
+      POSTGRES_USER: ${DB_USER:-root_user}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./deploy/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-root_user} -d ${DB_NAME:-main_logic_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - default
+
+  redis:
+    image: redis:7-alpine
+    container_name: mainlogic-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - default
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: mainlogic-rabbitmq
+    restart: unless-stopped
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - default
+
+  scraper:
+    build: ./scraper-service
+    image: mainlogic-scraper:latest
+    container_name: mainlogic-scraper
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - scraper_cache:/data
+    networks:
+      - default
+
+  api:
+    build: .
+    image: mainlogic-app:latest
+    container_name: mainlogic-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - REDIS_URL=redis://redis:6379
+      - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672
+      - SCRAPER_SERVICE_URL=http://scraper:8080
+    ports:
+      - "3000:3000"
+    command: ["npm", "start"]
+    networks:
+      - default
+      - observability
+
+  worker-location:
+    build: .
+    image: mainlogic-app:latest
+    container_name: mainlogic-worker-location
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      api:
+        condition: service_started
+    env_file:
+      - .env
+    environment:
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - REDIS_URL=redis://redis:6379
+      - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672
+    command: ["npm", "run", "worker:location:prod"]
+    networks:
+      - default
+      - observability
+
+  worker-notifications:
+    build: .
+    image: mainlogic-app:latest
+    container_name: mainlogic-worker-notifications
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      api:
+        condition: service_started
+    env_file:
+      - .env
+    environment:
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - REDIS_URL=redis://redis:6379
+      - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672
+    command: ["npm", "run", "worker:notifications:prod"]
+    networks:
+      - default
+      - observability
+
+  worker-messaging:
+    build: .
+    image: mainlogic-app:latest
+    container_name: mainlogic-worker-messaging
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      api:
+        condition: service_started
+    env_file:
+      - .env
+    environment:
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - REDIS_URL=redis://redis:6379
+      - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672
+    command: ["npm", "run", "worker:messaging:prod"]
+    networks:
+      - default
+      - observability
+
+  nginx:
+    image: nginx:alpine
+    container_name: mainlogic-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      - api
+    volumes:
+      - ./nginx.local.conf:/etc/nginx/nginx.conf:ro
+      - ./certbot/conf:/etc/letsencrypt:ro
+      - ./certbot/www:/var/www/certbot:ro
+    networks:
+      - default
+      - observability
+
+volumes:
+  postgres_data:
+  redis_data:
+  rabbitmq_data:
+  scraper_cache:
+
+networks:
+  observability:
+    external: true
+    name: mainlogic-observability
