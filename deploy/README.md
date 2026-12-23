@@ -1,5 +1,37 @@
 # Deployment (Ubuntu/Debian VM)
 
+## GitHub Actions CI/CD (Oracle VM)
+
+Pushes and pull requests to `main` run [`.github/workflows/ci-cd.yml`](../.github/workflows/ci-cd.yml):
+
+1. **CI (`ci` job):** runs `npm ci`, `npx tsc --noEmit`, unit tests (`SKIP_REDIS=true SKIP_RABBITMQ=true`), and `npm run build` on GitHub's runner — keeping test/install load off the Oracle VM.
+2. **CD (`deploy` job):** on `push` to `main` (or manual `workflow_dispatch`) after CI passes, ships a `git bundle` over SSH to the Oracle VM, updates `/opt/mainlogic.git` (`refs/heads/main`) via `git fetch` (so it does **not** trigger the legacy `post-receive` hook), checks out the commit into `/opt/mainlogic` (preserving untracked `.env`, `observability/.env`, and `certbot/`), and runs `docker compose -f docker-compose.prod.yml up -d --build` with 3 retries and rollback on failure. The observability stack remains independent and untouched.
+
+### Required GitHub Secrets
+
+Add these in **GitHub repo → Settings → Secrets and variables → Actions**:
+
+| Secret | Required | Description |
+|---|---|---|
+| `ORACLE_HOST` | Yes | Public IP or hostname of the Oracle VM |
+| `ORACLE_USER` | Yes | SSH user on the VM (e.g., `ubuntu` or `opc`) |
+| `ORACLE_SSH_KEY` | Yes | Full contents of the Oracle VM SSH private key file |
+| `ORACLE_SSH_PORT` | No | SSH port (defaults to `22`) |
+| `ORACLE_SSH_KNOWN_HOSTS` | No | Output of `ssh-keyscan -p 22 -H <ORACLE_HOST>` to pin strict host key checking |
+| `ORACLE_GIT_DIR` | No | Bare git repo path on the VM (defaults to `/opt/mainlogic.git`) |
+| `ORACLE_TARGET_DIR` | No | App checkout / Compose directory (defaults to `/opt/mainlogic`) |
+
+### Notes on the legacy `post-receive` hook
+
+- Ensure `ORACLE_USER` has read/write access to `/opt/mainlogic` and `/opt/mainlogic.git`, and permission to run `docker compose`.
+- Because Actions uses `git fetch` from an uploaded bundle, it works for both public and private GitHub repos without adding a GitHub deploy key to the VM, and it will not double-trigger `/opt/mainlogic.git/hooks/post-receive`.
+- Once you confirm GitHub Actions deploys cleanly, you can optionally disable the legacy hook on the VM so accidental manual `git push` commands don't run a competing deploy:
+  ```bash
+  chmod -x /opt/mainlogic.git/hooks/post-receive
+  ```
+
+---
+
 ## Local development (RabbitMQ)
 
 To run RabbitMQ locally for testing:

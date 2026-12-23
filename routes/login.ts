@@ -45,6 +45,42 @@ const GetCountriesSchema = z.object({
   search: z.string().optional(),
 });
 
+type CountryRow = {
+  country_name: string;
+  country_code: string;
+  flag_url: string | null;
+  phone_code: string | null;
+};
+
+const COUNTRIES_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+let countriesCache: { rows: CountryRow[]; expiresAt: number } | null = null;
+let countriesInFlight: Promise<CountryRow[]> | null = null;
+
+async function loadCountries(): Promise<CountryRow[]> {
+  if (countriesCache && Date.now() < countriesCache.expiresAt) {
+    return countriesCache.rows;
+  }
+
+  if (!countriesInFlight) {
+    countriesInFlight = pool
+      .query<CountryRow>(
+        "SELECT country_name, country_code, flag_url, phone_code FROM countries ORDER BY country_name ASC"
+      )
+      .then(({ rows }) => {
+        countriesCache = {
+          rows,
+          expiresAt: Date.now() + COUNTRIES_CACHE_TTL_MS,
+        };
+        return rows;
+      })
+      .finally(() => {
+        countriesInFlight = null;
+      });
+  }
+
+  return countriesInFlight;
+}
+
 export default async function loginRoutes(app: FastifyInstance) {
   app.post("/login", async (req: FastifyRequest, reply: FastifyReply) => {
     const parsed = LoginSchema.safeParse(req.body);
@@ -170,27 +206,27 @@ export default async function loginRoutes(app: FastifyInstance) {
     const { country_code, search } = parsed.data;
 
     try {
-      let sql = "SELECT country_name, country_code, flag_url, phone_code FROM countries";
-      const conditions: string[] = [];
-      const params: string[] = [];
+      let rows: CountryRow[];
+      try {
+        rows = await loadCountries();
+      } catch (dbErr) {
+        if (countriesCache) {
+          req.log.warn({ err: dbErr }, "get-countries cache refresh failed; serving stale cache");
+          rows = countriesCache.rows;
+        } else {
+          throw dbErr;
+        }
+      }
 
       if (country_code) {
-        params.push(`%${country_code}%`);
-        conditions.push(`country_code ILIKE $${params.length}`);
+        const needle = country_code.toLowerCase();
+        rows = rows.filter((r) => r.country_code?.toLowerCase().includes(needle));
       }
 
       if (search) {
-        params.push(`%${search}%`);
-        conditions.push(`country_name ILIKE $${params.length}`);
+        const needle = search.toLowerCase();
+        rows = rows.filter((r) => r.country_name?.toLowerCase().includes(needle));
       }
-
-      if (conditions.length > 0) {
-        sql += " WHERE " + conditions.join(" AND ");
-      }
-
-      sql += " ORDER BY country_name ASC";
-
-      const { rows } = await pool.query(sql, params);
 
       return reply.status(200).send({
         success: true,
@@ -199,7 +235,7 @@ export default async function loginRoutes(app: FastifyInstance) {
       });
     } catch (error) {
       req.log.error({ err: error }, "get-countries error");
-      return reply.status(400).send({ success: false, error: (error as Error).message });
+      return reply.status(500).send({ success: false, error: "Unable to load countries" });
     }
   };
 

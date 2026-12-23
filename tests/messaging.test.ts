@@ -72,18 +72,21 @@ const poolStub = {
     const sqlLower = sql.trim().toLowerCase();
 
     if (sqlLower.includes("from conversations c") && sqlLower.includes("left join users")) {
+      const lastMsg = scenario.messagesResult.messages.length > 0 ? scenario.messagesResult.messages[0] : null;
       const rows = scenario.conversations.map((conv) => ({
         ...conv,
         p1_first_name: "John",
         p1_last_name: "Doe",
         p2_first_name: "Jane",
         p2_last_name: "Smith",
+        last_msg_id: lastMsg?.id ?? null,
+        last_msg_envelope: lastMsg?.envelope ?? null,
+        last_msg_sender_id: lastMsg?.sender_id ?? null,
+        last_msg_created_at: lastMsg?.created_at ?? null,
+        last_msg_attachment_url: lastMsg?.attachment_url ?? null,
+        last_msg_attachment_type: lastMsg?.attachment_type ?? null,
       }));
       return { rows, rowCount: rows.length };
-    }
-
-    if (sqlLower.includes("from messages") && sqlLower.includes("order by created_at desc") && sqlLower.includes("limit 1")) {
-      return { rows: scenario.messagesResult.messages.length > 0 ? [scenario.messagesResult.messages[0]] : [], rowCount: 1 };
     }
 
     return { rows: [], rowCount: 0 };

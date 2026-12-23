@@ -1232,7 +1232,7 @@ export function createConnectionsRoutes(
           event: "connection_list_fetched",
           userId,
           requestId,
-          status: "accepted",
+          status: "pending",
           role,
           count: connections.length,
           durationMs: requestDurationMs,

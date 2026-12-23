@@ -1,0 +1,221 @@
+name: CI/CD
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Typecheck, Test & Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Run unit tests
+        env:
+          SKIP_REDIS: "true"
+          SKIP_RABBITMQ: "true"
+        run: |
+          npm test
+          node --test --import tsx \
+            tests/assistant-langchain.test.ts \
+            tests/assistant-routes.test.ts \
+            tests/db-retry.test.ts \
+            tests/single-ai-fixes.test.ts
+
+      - name: Build
+        run: npm run build
+
+  deploy:
+    name: Deploy to Oracle VM
+    needs: ci
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: deploy-oracle-prod
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate deployment secrets
+        env:
+          ORACLE_HOST: ${{ secrets.ORACLE_HOST }}
+          ORACLE_USER: ${{ secrets.ORACLE_USER }}
+          ORACLE_SSH_KEY: ${{ secrets.ORACLE_SSH_KEY }}
+        run: |
+          missing=0
+          for var in ORACLE_HOST ORACLE_USER ORACLE_SSH_KEY; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Missing required GitHub secret: ${var}"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Configure SSH
+        env:
+          ORACLE_HOST: ${{ secrets.ORACLE_HOST }}
+          ORACLE_SSH_KEY: ${{ secrets.ORACLE_SSH_KEY }}
+          ORACLE_SSH_PORT: ${{ secrets.ORACLE_SSH_PORT }}
+          ORACLE_SSH_KNOWN_HOSTS: ${{ secrets.ORACLE_SSH_KNOWN_HOSTS }}
+        run: |
+          PORT="${ORACLE_SSH_PORT:-22}"
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+
+          printf '%s\n' "$ORACLE_SSH_KEY" | tr -d '\r' > "$HOME/.ssh/oracle_key"
+          chmod 600 "$HOME/.ssh/oracle_key"
+
+          if [ -n "$ORACLE_SSH_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$ORACLE_SSH_KNOWN_HOSTS" | tr -d '\r' > "$HOME/.ssh/known_hosts"
+          else
+            echo "::warning::ORACLE_SSH_KNOWN_HOSTS is not set; using ssh-keyscan. Pin this secret for strict host key verification."
+            ssh-keyscan -p "$PORT" -H "$ORACLE_HOST" >> "$HOME/.ssh/known_hosts"
+          fi
+          chmod 644 "$HOME/.ssh/known_hosts"
+
+      - name: Create git bundle
+        run: git bundle create /tmp/deploy.bundle HEAD
+
+      - name: Upload bundle and deploy on Oracle VM
+        env:
+          ORACLE_HOST: ${{ secrets.ORACLE_HOST }}
+          ORACLE_USER: ${{ secrets.ORACLE_USER }}
+          ORACLE_SSH_PORT: ${{ secrets.ORACLE_SSH_PORT }}
+          ORACLE_GIT_DIR: ${{ secrets.ORACLE_GIT_DIR }}
+          ORACLE_TARGET_DIR: ${{ secrets.ORACLE_TARGET_DIR }}
+        run: |
+          PORT="${ORACLE_SSH_PORT:-22}"
+          GIT_DIR="${ORACLE_GIT_DIR:-/opt/mainlogic.git}"
+          TARGET_DIR="${ORACLE_TARGET_DIR:-/opt/mainlogic}"
+          REMOTE_BUNDLE="/tmp/mainlogic-deploy-${GITHUB_SHA}.bundle"
+          SSH_OPTS=(-i "$HOME/.ssh/oracle_key" -p "$PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=20)
+
+          echo "-> Uploading bundle to ${ORACLE_USER}@${ORACLE_HOST}:${REMOTE_BUNDLE}..."
+          ssh "${SSH_OPTS[@]}" "${ORACLE_USER}@${ORACLE_HOST}" "cat > '${REMOTE_BUNDLE}'" < /tmp/deploy.bundle
+
+          echo "-> Deploying ${GITHUB_SHA} on Oracle VM..."
+          ssh "${SSH_OPTS[@]}" "${ORACLE_USER}@${ORACLE_HOST}" \
+            bash -s -- "$GIT_DIR" "$TARGET_DIR" "$REMOTE_BUNDLE" "$GITHUB_SHA" <<'REMOTE_SCRIPT'
+          set -euo pipefail
+
+          GIT_DIR="$1"
+          TARGET_DIR="$2"
+          BUNDLE="$3"
+          EXPECTED_SHA="$4"
+          DEPLOYED_SHA_FILE="${GIT_DIR}/deployed-sha"
+
+          cleanup() {
+            rm -f "$BUNDLE"
+          }
+          trap cleanup EXIT
+
+          echo "============================================="
+          echo " Starting GitHub Actions Deployment"
+          echo " Commit: ${EXPECTED_SHA}"
+          echo "============================================="
+
+          if [ ! -d "$GIT_DIR" ]; then
+            echo "-> Initializing bare repository at ${GIT_DIR}..."
+            mkdir -p "$(dirname "$GIT_DIR")"
+            git init --bare "$GIT_DIR"
+          fi
+
+          if [ -f "$DEPLOYED_SHA_FILE" ]; then
+            PREV_REV="$(cat "$DEPLOYED_SHA_FILE")"
+          else
+            PREV_REV="$(git --git-dir="$GIT_DIR" rev-parse --verify refs/heads/main 2>/dev/null || true)"
+          fi
+
+          echo "-> Fetching bundle into ${GIT_DIR} (refs/heads/main)..."
+          git --git-dir="$GIT_DIR" fetch -f "$BUNDLE" "HEAD:refs/heads/main"
+          NEW_REV="$(git --git-dir="$GIT_DIR" rev-parse refs/heads/main)"
+
+          if [ "$NEW_REV" != "$EXPECTED_SHA" ]; then
+            echo "ERROR: Expected commit ${EXPECTED_SHA} but got ${NEW_REV}" >&2
+            exit 1
+          fi
+
+          FREE_RAM="$(free -m | awk '/^Mem:/{print $4}')"
+          if [ -n "$FREE_RAM" ] && [ "$FREE_RAM" -lt 500 ]; then
+            echo "WARNING: Low memory detected (${FREE_RAM} MB). Build may fail."
+            echo "Consider adding a swap file if this persists."
+          fi
+
+          echo "-> Checking out ${PREV_REV:-<none>} -> ${NEW_REV} into ${TARGET_DIR}..."
+          mkdir -p "$TARGET_DIR"
+          git --work-tree="$TARGET_DIR" --git-dir="$GIT_DIR" checkout -f "$NEW_REV"
+
+          cd "$TARGET_DIR"
+          if [ ! -f ".env" ]; then
+            echo "ERROR: Missing ${TARGET_DIR}/.env on the Oracle VM." >&2
+            exit 1
+          fi
+
+          echo "-> Building and deploying Docker containers..."
+          MAX_RETRIES=3
+          COUNT=0
+          SUCCESS=0
+
+          while [ "$COUNT" -lt "$MAX_RETRIES" ]; do
+            COUNT=$((COUNT + 1))
+            echo "   [Attempt ${COUNT}/${MAX_RETRIES}] Building containers..."
+
+            if DOCKER_BUILDKIT=1 COMPOSE_DOCKER_CLI_BUILD=1 docker compose -f docker-compose.prod.yml up -d --build; then
+              SUCCESS=1
+              break
+            else
+              echo "   !!! Build failed on attempt ${COUNT} !!!"
+              if [ "$COUNT" -lt "$MAX_RETRIES" ]; then
+                echo "   Waiting 5 seconds before retrying..."
+                sleep 5
+              fi
+            fi
+          done
+
+          if [ "$SUCCESS" -eq 1 ]; then
+            echo "$NEW_REV" > "$DEPLOYED_SHA_FILE"
+            echo "============================================="
+            echo " Deployment Successful: ${NEW_REV}"
+            echo "============================================="
+          else
+            echo "-> FATAL: Docker Compose build failed after ${MAX_RETRIES} attempts." >&2
+            if [ -n "$PREV_REV" ] && git --git-dir="$GIT_DIR" cat-file -e "${PREV_REV}^{commit}" 2>/dev/null; then
+              echo "-> Reverting code to previous commit: ${PREV_REV}"
+              git --work-tree="$TARGET_DIR" --git-dir="$GIT_DIR" checkout -f "$PREV_REV"
+              docker compose -f docker-compose.prod.yml up -d
+            fi
+            exit 1
+          fi
+          REMOTE_SCRIPT
+
+      - name: Cleanup local secrets and bundle
+        if: always()
+        run: rm -f "$HOME/.ssh/oracle_key" "$HOME/.ssh/known_hosts" /tmp/deploy.bundle

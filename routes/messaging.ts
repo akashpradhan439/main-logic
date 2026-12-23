@@ -310,10 +310,20 @@ export function createMessagingRoutes(
         const { rows: data } = await pool.query(
           `SELECT c.id, c.participant_one, c.participant_two, c.initiator_user_id, c.created_at, c.updated_at,
                   p1.first_name as p1_first_name, p1.last_name as p1_last_name,
-                  p2.first_name as p2_first_name, p2.last_name as p2_last_name
+                  p2.first_name as p2_first_name, p2.last_name as p2_last_name,
+                  lm.id as last_msg_id, lm.envelope as last_msg_envelope,
+                  lm.sender_id as last_msg_sender_id, lm.created_at as last_msg_created_at,
+                  lm.attachment_url as last_msg_attachment_url, lm.attachment_type as last_msg_attachment_type
            FROM conversations c
            LEFT JOIN users p1 ON c.participant_one = p1.id
            LEFT JOIN users p2 ON c.participant_two = p2.id
+           LEFT JOIN LATERAL (
+             SELECT id, envelope, sender_id, created_at, attachment_url, attachment_type
+             FROM messages m
+             WHERE m.conversation_id = c.id
+             ORDER BY m.created_at DESC
+             LIMIT 1
+           ) lm ON true
            WHERE c.participant_one = $1 OR c.participant_two = $1
            ORDER BY c.updated_at DESC`,
           [userId]
@@ -324,22 +334,23 @@ export function createMessagingRoutes(
         );
         const readySet = await usersWithUsableBundles(pool, otherUserIds);
 
-        const conversations = await Promise.all((data ?? []).map(async (conv) => {
+        const conversations = (data ?? []).map((conv) => {
           const isP1 = conv.participant_one === userId;
           const otherUserId = isP1 ? conv.participant_two : conv.participant_one;
           const otherUserProfile = isP1
             ? { first_name: conv.p2_first_name, last_name: conv.p2_last_name }
             : { first_name: conv.p1_first_name, last_name: conv.p1_last_name };
 
-          const { rows: lastMsgRows } = await pool.query(
-            `SELECT id, envelope, sender_id, created_at, attachment_url, attachment_type
-             FROM messages
-             WHERE conversation_id = $1
-             ORDER BY created_at DESC
-             LIMIT 1`,
-            [conv.id]
-          );
-          const lastMsg = lastMsgRows[0] ?? null;
+          const lastMsg = conv.last_msg_id
+            ? {
+                id: conv.last_msg_id,
+                envelope: conv.last_msg_envelope,
+                sender_id: conv.last_msg_sender_id,
+                created_at: conv.last_msg_created_at,
+                attachment_url: conv.last_msg_attachment_url,
+                attachment_type: conv.last_msg_attachment_type,
+              }
+            : null;
 
           let decodedEnvelope: MessageEnvelope | null = null;
           if (lastMsg?.envelope) {
@@ -375,7 +386,7 @@ export function createMessagingRoutes(
               attachmentType: lastMsg.attachment_type,
             } : null,
           };
-        }));
+        });
 
         log.info(
           { event: "conversations_list_success", userId, requestId, count: conversations.length },

@@ -25,6 +25,8 @@ All indexes in the `public` schema, grouped by table. PK indexes are included fo
 | `idx_connections_requester` | btree | `(requester_id)` | Fetch all connections for a user (requester side) |
 | `idx_connections_addressee` | btree | `(addressee_id)` | Fetch all connections for a user (addressee side) |
 | `idx_connections_status` | btree | `(status)` | Filter by status; also supports `status = 'accepted'` scans in the location worker |
+| `idx_connections_addressee_status` | btree | `(addressee_id, status)` | Incoming pending/filtered connection requests per user |
+| `idx_connections_requester_status` | btree | `(requester_id, status)` | Outgoing pending/filtered connection requests per user |
 
 ---
 

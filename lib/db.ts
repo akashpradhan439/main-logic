@@ -10,6 +10,8 @@ export const pool = new pg.Pool({
   max: 20,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 5000,
+  statement_timeout: 10000,
+  query_timeout: 10000,
 });
 
 pool.on("error", (err) => {
