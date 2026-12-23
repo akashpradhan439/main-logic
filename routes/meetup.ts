@@ -213,22 +213,17 @@ export function createMeetupRoutes(overrides: Partial<MeetupRouteDeps> = {}) {
         }
 
         // Cache check
-        const h3Cell = user.h3_cell as string;
-        const cacheKey = `meetup:spots:${userId}:${h3Cell}:${type}`;
-        try {
-          const cached = await redisGet(cacheKey);
-          if (cached) {
-            try {
-              const parsedCache = JSON.parse(cached);
-              return reply
-                .status(200)
-                .send({ success: true, cached: true, type, spots: parsedCache });
-            } catch {
-              // fall through on parse error
-            }
+        const cacheKey = `meetup:spots:${userId}:${type}`;
+        const cached = await redisGet(cacheKey);
+        if (cached) {
+          try {
+            const parsedCache = JSON.parse(cached);
+            return reply
+              .status(200)
+              .send({ success: true, cached: true, type, spots: parsedCache });
+          } catch {
+            // fall through on parse error
           }
-        } catch (err) {
-          log.warn({ event: "meetup_spots_cache_read_failure", userId, type, err }, "Meet-up spots cache read failed");
         }
 
         const queryByType: Record<string, string> = {
@@ -293,11 +288,7 @@ export function createMeetupRoutes(overrides: Partial<MeetupRouteDeps> = {}) {
           return reply.status(503).send({ success: false, error: "suggestions_unavailable" });
         }
 
-        try {
-          await redisSet(cacheKey, JSON.stringify(spots), MEETUP_CACHE_TTL_SECONDS);
-        } catch (err) {
-          log.warn({ event: "meetup_spots_cache_write_failure", userId, type, err }, "Meet-up spots cache write failed");
-        }
+        await redisSet(cacheKey, JSON.stringify(spots), MEETUP_CACHE_TTL_SECONDS);
 
         log.info(
           { event: "meetup_spots_generated", userId, type, count: spots.length },
