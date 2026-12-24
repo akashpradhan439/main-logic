@@ -5,13 +5,16 @@
 #   docker network create mainlogic-observability
 #   docker compose -f docker-compose.local.yml up -d --build
 #
-# Endpoints:
-#   API (via Nginx):   http://localhost
-#   API (direct):      http://localhost:3000
-#   PostgreSQL:        localhost:5432
-#   Redis:             localhost:6379
-#   RabbitMQ UI:       http://localhost:15672 (guest / guest)
-#   Scraper sidecar:   http://localhost:8080
+# Endpoints (bound to 127.0.0.1 only — nothing exposed over Wi-Fi/LAN):
+#   API (via Nginx):   http://127.0.0.1  /  https://api.zuddle.click
+#   API (direct):      http://127.0.0.1:3000
+#   PostgreSQL:        127.0.0.1:5432
+#   Redis:             127.0.0.1:6379
+#   RabbitMQ UI:       http://127.0.0.1:15672 (guest / guest)
+#   Scraper sidecar:   http://127.0.0.1:8080
+#
+# Cloudflare Tunnel (optional, after setting CLOUDFLARE_TUNNEL_TOKEN in .env):
+#   docker compose -f docker-compose.local.yml --profile tunnel up -d cloudflared
 
 services:
   postgres:
@@ -23,7 +26,7 @@ services:
       POSTGRES_USER: ${DB_USER:-root_user}
       POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./deploy/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
@@ -40,7 +43,7 @@ services:
     container_name: mainlogic-redis
     restart: unless-stopped
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -56,8 +59,8 @@ services:
     container_name: mainlogic-rabbitmq
     restart: unless-stopped
     ports:
-      - "5672:5672"
-      - "15672:15672"
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
     healthcheck:
@@ -75,7 +78,7 @@ services:
     container_name: mainlogic-scraper
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - scraper_cache:/data
     networks:
@@ -102,7 +105,7 @@ services:
       - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672
       - SCRAPER_SERVICE_URL=http://scraper:8080
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     command: ["npm", "start"]
     networks:
       - default
@@ -191,8 +194,8 @@ services:
     container_name: mainlogic-nginx
     restart: unless-stopped
     ports:
-      - "80:80"
-      - "443:443"
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:443:443"
     depends_on:
       - api
     volumes:
@@ -202,6 +205,19 @@ services:
     networks:
       - default
       - observability
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: mainlogic-cloudflared
+    restart: unless-stopped
+    profiles: ["tunnel"]
+    depends_on:
+      - nginx
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
+    command: ["tunnel", "--no-autoupdate", "run"]
+    networks:
+      - default
 
 volumes:
   postgres_data:
