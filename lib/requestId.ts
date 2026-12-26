@@ -2,7 +2,7 @@ const SAFE_REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
 export type AppEnv = "dev" | "prod";
 
-const DEV_API_HOST = "dev.api.zuddle.click";
+const DEV_API_HOST = "dev-api.zuddle.click";
 const PROD_API_HOST = "api.zuddle.click";
 
 function readHeaderValue(value: unknown): string | undefined {

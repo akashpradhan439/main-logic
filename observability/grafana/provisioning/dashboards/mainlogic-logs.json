@@ -15,7 +15,7 @@
       }
     ]
   },
-  "description": "Live container logs for dev.api.zuddle.click only (Alloy drops prod and untagged logs), with HTTP status filtering (including non-200 only) and request_id correlation across Nginx, Fastify API, and RabbitMQ workers.",
+  "description": "Live container logs for dev-api.zuddle.click only (Alloy drops prod and untagged logs), with HTTP status filtering (including non-200 only) and request_id correlation across Nginx, Fastify API, and RabbitMQ workers.",
   "editable": false,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 0,
@@ -29,7 +29,7 @@
       "tags": [],
       "targetBlank": true,
       "title": "Open Live Tail (Explore)",
-      "tooltip": "Open Grafana Explore in Loki to use real-time WebSocket Live Tail for dev.api.zuddle.click",
+      "tooltip": "Open Grafana Explore in Loki to use real-time WebSocket Live Tail for dev-api.zuddle.click",
       "type": "link",
       "url": "/grafana/explore?schemaVersion=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22loki%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22expr%22%3A%22%7Bservice%3D~%5C%22.%2B%5C%22%2C%20env%3D%5C%22dev%5C%22%7D%22%2C%22queryType%22%3A%22range%22%2C%22datasource%22%3A%7B%22type%22%3A%22loki%22%2C%22uid%22%3A%22loki%22%7D%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-15m%22%2C%22to%22%3A%22now%22%7D%7D%7D"
     },
@@ -41,7 +41,7 @@
       "tags": [],
       "targetBlank": true,
       "title": "Open Non-200 Live Tail (Explore)",
-      "tooltip": "Open Grafana Explore in Loki filtered to non-200 HTTP responses on dev.api.zuddle.click",
+      "tooltip": "Open Grafana Explore in Loki filtered to non-200 HTTP responses on dev-api.zuddle.click",
       "type": "link",
       "url": "/grafana/explore?schemaVersion=1&panes=%7B%22a%22%3A%7B%22datasource%22%3A%22loki%22%2C%22queries%22%3A%5B%7B%22refId%22%3A%22A%22%2C%22expr%22%3A%22%7Bservice%3D~%5C%22.%2B%5C%22%2C%20env%3D%5C%22dev%5C%22%7D%20%7C%20status_code%20%3D~%20%5C%22(%5B1345%5D%5B0-9%5D%7B2%7D%7C20%5B1-9%5D%7C2%5B1-9%5D%5B0-9%5D)%5C%22%22%2C%22queryType%22%3A%22range%22%2C%22datasource%22%3A%7B%22type%22%3A%22loki%22%2C%22uid%22%3A%22loki%22%7D%7D%5D%2C%22range%22%3A%7B%22from%22%3A%22now-15m%22%2C%22to%22%3A%22now%22%7D%7D%7D"
     }
@@ -143,7 +143,7 @@
         "type": "loki",
         "uid": "loki"
       },
-      "description": "Correlated dev.api.zuddle.click logs across Nginx, Fastify API, and workers. Use the Status filter to focus on non-200 HTTP responses, or paste an X-Request-Id / reqId / requestId into Request ID to trace a request end-to-end.",
+      "description": "Correlated dev-api.zuddle.click logs across Nginx, Fastify API, and workers. Use the Status filter to focus on non-200 HTTP responses, or paste an X-Request-Id / reqId / requestId into Request ID to trace a request end-to-end.",
       "gridPos": {
         "h": 18,
         "w": 24,

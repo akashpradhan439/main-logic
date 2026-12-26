@@ -125,7 +125,7 @@ docker compose -f docker-compose.prod.yml up -d --build
 docker compose -f observability/docker-compose.yml up -d
 ```
 
-Open <https://dev.api.zuddle.click/grafana/> and sign in with the credentials from
+Open <https://dev-api.zuddle.click/grafana/> and sign in with the credentials from
 `observability/.env`. Prometheus is provisioned as the default datasource and
 Loki is provisioned for container logs, with the Git-tracked `MainLogic Overview`
 and `MainLogic Logs` dashboards loaded read-only from
@@ -151,13 +151,13 @@ Prometheus, Loki, Alloy, Grafana, or exporter port is published on the host.
 Grafana Alloy mounts `/var/run/docker.sock` read-only (`user: "0"`) and reads
 stdout/stderr logs from `mainlogic-*` containers (excluding `mainlogic-loki`
 and `mainlogic-alloy` to prevent feedback loops). Only logs tagged `env="dev"`
-(originating from `dev.api.zuddle.click`) are forwarded to Loki; all `prod` and
+(originating from `dev-api.zuddle.click`) are forwarded to Loki; all `prod` and
 untagged logs are dropped in Alloy before storage. Stream labels are kept
 low-cardinality (`container`, `service`, `project`, `stream`, `env`), while Nginx
 `request_id` / `host`, HTTP `status_code`, Fastify `reqId`, and worker
 `requestId` values are attached as Loki structured metadata.
 
-Nginx maps `Host` (`dev.api.zuddle.click` → `dev`, everything else → `prod`),
+Nginx maps `Host` (`dev-api.zuddle.click` → `dev`, everything else → `prod`),
 logs `host=$host app_env=$app_env`, and overwrites `X-App-Env` before proxying
 to `api:3000`. Fastify and RabbitMQ workers attach `env` (`dev` | `prod`) to
 request-scoped logs so Alloy keeps only `dev` logs and prevents spoofed headers
@@ -166,7 +166,7 @@ on `api.zuddle.click`.
 To trace a dev request across Nginx, Fastify API, and RabbitMQ workers in Grafana:
 1. Open **MainLogic Logs** (or click **Open Live Tail (Explore)** /
    **Open Non-200 Live Tail (Explore)**) at
-   <https://dev.api.zuddle.click/grafana/>.
+   <https://dev-api.zuddle.click/grafana/>.
 2. Use the **Status** filter (`All`, `Non-200`, `4xx/5xx`, `200 only`) to narrow
    to non-200 HTTP responses, and paste the `request_id` into the **Request ID**
    filter (or run `{container=~"mainlogic-.*", env="dev"} | request_id="<id>"`).
@@ -183,22 +183,18 @@ docker run --rm \
 
 Nginx joins both the application `default` network and
 `mainlogic-observability`, so it can reach `api:3000` and `grafana:3000`.
-Grafana is exposed **only** on `dev.api.zuddle.click` (removed from
+Grafana is exposed **only** on `dev-api.zuddle.click` (removed from
 `api.zuddle.click`). The `/grafana/` location uses Docker DNS at request time;
 Nginx still starts cleanly when the observability stack is stopped, and requests
-return 502 until Grafana is available. On `dev.api.zuddle.click`, port 80
-redirects `/grafana*` to HTTPS (in addition to `/` redirect and ACME challenge
-handling); requests to `/grafana` on HTTPS are redirected to `/grafana/`.
+return 502 until Grafana is available. TLS is terminated at Cloudflare (Nginx
+listens on port `80` only and passes through `X-Forwarded-Proto`); requests to
+`/grafana` redirect to `/grafana/`.
 
-Before reloading Nginx on the VM, ensure DNS for `dev.api.zuddle.click` points
-to the VM and issue its Let's Encrypt certificate under
-`/opt/mainlogic/certbot/conf/live/dev.api.zuddle.click/`. Then validate `nginx.conf`
-before reloading:
+Validate `nginx.conf` before reloading:
 
 ```bash
 docker run --rm \
   -v "$PWD/nginx.conf:/etc/nginx/nginx.conf:ro" \
-  -v /opt/mainlogic/certbot/conf:/etc/letsencrypt:ro \
   nginx:alpine nginx -t
 docker compose -f docker-compose.prod.yml exec nginx nginx -s reload
 ```

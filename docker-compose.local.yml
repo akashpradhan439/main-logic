@@ -195,13 +195,10 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:80:80"
-      - "127.0.0.1:443:443"
     depends_on:
       - api
     volumes:
       - ./nginx.local.conf:/etc/nginx/nginx.conf:ro
-      - ./certbot/conf:/etc/letsencrypt:ro
-      - ./certbot/www:/var/www/certbot:ro
     networks:
       - default
       - observability
@@ -210,7 +207,6 @@ services:
     image: cloudflare/cloudflared:latest
     container_name: mainlogic-cloudflared
     restart: unless-stopped
-    profiles: ["tunnel"]
     depends_on:
       - nginx
     environment:

@@ -318,8 +318,8 @@ test("publishJsonEvent propagates requestId in AMQP properties and logs it on sk
 
 test("resolveAppEnv prefers trusted x-app-env and falls back to known Host headers", () => {
   assert.equal(resolveAppEnv("dev", "api.zuddle.click"), "dev");
-  assert.equal(resolveAppEnv("PROD", "dev.api.zuddle.click"), "prod");
-  assert.equal(resolveAppEnv("staging", "dev.api.zuddle.click:443"), "dev");
+  assert.equal(resolveAppEnv("PROD", "dev-api.zuddle.click"), "prod");
+  assert.equal(resolveAppEnv("staging", "dev-api.zuddle.click:443"), "dev");
   assert.equal(resolveAppEnv(undefined, "api.zuddle.click"), "prod");
   assert.equal(resolveAppEnv("invalid", "unknown.example.com"), undefined);
 });
@@ -348,7 +348,7 @@ test("registerAppEnvLogger binds env on Fastify request logs", async () => {
     const devRes = await app.inject({
       method: "GET",
       url: "/env-test",
-      headers: { "x-app-env": "dev", host: "dev.api.zuddle.click" },
+      headers: { "x-app-env": "dev", host: "dev-api.zuddle.click" },
     });
     assert.equal(devRes.statusCode, 200);
 

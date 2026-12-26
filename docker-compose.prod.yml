@@ -103,13 +103,10 @@ services:
     restart: always
     ports:
       - "80:80"
-      - "443:443"
     depends_on:
       - api
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
-      - /opt/mainlogic/certbot/conf:/etc/letsencrypt
-      - /opt/mainlogic/certbot/www:/var/www/certbot
     networks:
       - default
       - observability
